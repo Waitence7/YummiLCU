@@ -191,31 +191,36 @@ impl Client {
         crate::READY.load(Ordering::Relaxed)
     }
 
+    /// Per-client readiness and reconnect generation.
+    pub fn connected_epoch(&self) -> Option<u64> {
+        self.connection_manager.connected_epoch()
+    }
+
+    /// Whether the IPC manager thread is still running.
+    pub fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
     fn execute<A, E>(&mut self, cmd: Command, args: A, evt: Option<Event>) -> Result<Payload<E>>
     where
         A: Serialize + Send + Sync,
         E: Serialize + DeserializeOwned + Send + Sync,
     {
-        if !crate::READY.load(Ordering::Relaxed) {
+        if self.connected_epoch().is_none() {
             return Err(DiscordError::NotStarted);
         }
-
-        trace!("Executing command: {cmd:?}");
-
-        let message = Message::new(
-            OpCode::Frame,
-            Payload::with_nonce(cmd, Some(args), None, evt),
-        );
-        self.connection_manager.send(message?)?;
-        let Message { payload, .. } = self.connection_manager.recv()?;
-        trace!("Received response payload: {payload}");
-        let response: Payload<E> = serde_json::from_str(&payload)?;
-        trace!("Parsed response payload.");
-
-        match response.evt {
-            Some(Event::Error) => Err(DiscordError::SubscriptionFailed),
-            _ => Ok(response),
+        let request = Payload::with_nonce(cmd, Some(args), None, evt);
+        let nonce = request.nonce.clone().ok_or(DiscordError::Conversion)?;
+        self.connection_manager
+            .send(Message::new(OpCode::Frame, request)?)?;
+        let Message { payload, .. } = self.connection_manager.recv_response(&nonce, cmd)?;
+        let response: Payload<Value> = serde_json::from_str(&payload)?;
+        if response.evt == Some(Event::Error) {
+            return Err(DiscordError::SubscriptionFailed);
         }
+        Ok(serde_json::from_str(&payload)?)
     }
 
     /// Set the users current activity immediately

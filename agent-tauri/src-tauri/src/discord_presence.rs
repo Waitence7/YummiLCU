@@ -9,11 +9,14 @@ use discord_presence::{
         rich_presence::{ActivityType, DisplayType},
         EventData,
     },
-    Client, Event,
+    Client, DiscordError, Event,
 };
 use serde_json::Value;
 use tauri::AppHandle;
-use tokio::{sync::{mpsc, watch}, time::sleep};
+use tokio::{
+    sync::{mpsc, watch},
+    time::sleep,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -25,8 +28,10 @@ use crate::{
 const DEFAULT_DISCORD_APPLICATION_ID: &str = "1491092609001722106";
 const PRESENCE_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const DISCORD_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+const DISCORD_MIN_PUBLISH_INTERVAL: Duration = Duration::from_secs(15);
+const DISCORD_FAILURE_RECONNECT_THRESHOLD: u8 = 3;
 const DISCORD_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(250);
-const DISCORD_STARTUP_RETRY_ATTEMPTS: usize = 6;
+const DISCORD_STARTUP_RETRY_ATTEMPTS: usize = 16;
 const DISCORD_STARTING_ERROR: &str = "Discord IPC connection is starting";
 const LIVE_GAME_ENDPOINT: &str = "/liveclientdata/allgamedata";
 const DOWNLOAD_URL: &str = "https://yummi.duckdns.org/download";
@@ -38,7 +43,7 @@ const JOIN_REQUEST_MAX_DELAY: Duration = Duration::from_secs(90 * 60);
 const JOIN_REQUEST_LOOKUP_RETRY: Duration = Duration::from_secs(30);
 const JOIN_INVITE_RETRY: Duration = Duration::from_secs(15);
 const MATCH_CONTEXT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
-const PHASE_REPUBLISH_DELAY: Duration = Duration::from_millis(1500);
+const PHASE_REPUBLISH_DELAY: Duration = Duration::from_secs(15);
 const SLOW_PRESENCE_SET_ACTIVITY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +72,7 @@ struct PendingJoinRequest {
 #[derive(Clone, Debug)]
 struct PresenceSnapshot {
     phase_key: String,
+    game_id: Option<String>,
     details: String,
     state: String,
     started_at_ms: Option<u64>,
@@ -80,6 +86,7 @@ struct PresenceSnapshot {
 impl PresenceSnapshot {
     fn same_activity(&self, other: &Self) -> bool {
         self.phase_key == other.phase_key
+            && self.game_id == other.game_id
             && self.details == other.details
             && self.state == other.state
             && self.party == other.party
@@ -97,6 +104,8 @@ struct PresenceSession {
     join_request_sender: mpsc::UnboundedSender<u64>,
     subscribed_to_join: bool,
     subscribed_to_join_request: bool,
+    connection_epoch: Option<u64>,
+    consecutive_failures: u8,
 }
 
 impl PresenceSession {
@@ -110,16 +119,24 @@ impl PresenceSession {
             join_request_sender,
             subscribed_to_join: false,
             subscribed_to_join_request: false,
+            connection_epoch: None,
+            consecutive_failures: 0,
         }
     }
 
     fn is_connected(&self) -> bool {
-        self.client.is_some() && Client::is_ready()
+        self.client
+            .as_ref()
+            .and_then(Client::connected_epoch)
+            .is_some()
     }
 
     fn set_activity(&mut self, snapshot: &PresenceSnapshot) -> Result<(), String> {
         self.ensure_connected()?;
-        self.ensure_join_subscription()?;
+        if let Err(error) = self.ensure_join_subscription() {
+            self.note_ipc_failure(&error);
+            return Err(error.to_string());
+        }
 
         let result = self
             .client
@@ -179,13 +196,32 @@ impl PresenceSession {
 
                 activity
             })
-            .map(|_| ())
-            .map_err(|error| error.to_string());
+            .map(|_| ());
 
-        if result.is_err() {
+        match result {
+            Ok(()) => {
+                self.consecutive_failures = 0;
+                Ok(())
+            }
+            Err(error) => {
+                self.note_ipc_failure(&error);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn note_ipc_failure(&mut self, error: &DiscordError) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if matches!(
+            error,
+            DiscordError::ConnectionClosed
+                | DiscordError::SendMessage(_)
+                | DiscordError::IoError(_)
+                | DiscordError::NotStarted
+        ) || self.consecutive_failures >= DISCORD_FAILURE_RECONNECT_THRESHOLD
+        {
             self.disconnect();
         }
-        result
     }
 
     fn clear(&mut self) {
@@ -198,10 +234,15 @@ impl PresenceSession {
     }
 
     fn ensure_connected(&mut self) -> Result<(), String> {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.is_running())
+        {
+            self.disconnect();
+        }
         if self.client.is_some() {
-            return Client::is_ready()
-                .then_some(())
-                .ok_or_else(|| DISCORD_STARTING_ERROR.to_string());
+            return self.sync_connection_epoch();
         }
 
         let application_id = discord_application_id()
@@ -244,27 +285,36 @@ impl PresenceSession {
         self.client = Some(client);
         self.subscribed_to_join = false;
         self.subscribed_to_join_request = false;
-        Client::is_ready()
-            .then_some(())
-            .ok_or_else(|| DISCORD_STARTING_ERROR.to_string())
+        self.sync_connection_epoch()
     }
 
-    fn ensure_join_subscription(&mut self) -> Result<(), String> {
+    fn sync_connection_epoch(&mut self) -> Result<(), String> {
+        let epoch = self
+            .client
+            .as_ref()
+            .and_then(Client::connected_epoch)
+            .ok_or_else(|| DISCORD_STARTING_ERROR.to_string())?;
+        if self.connection_epoch != Some(epoch) {
+            self.connection_epoch = Some(epoch);
+            self.subscribed_to_join = false;
+            self.subscribed_to_join_request = false;
+            self.consecutive_failures = 0;
+        }
+        Ok(())
+    }
+
+    fn ensure_join_subscription(&mut self) -> Result<(), DiscordError> {
         let client = self
             .client
             .as_mut()
             .expect("presence client must exist before subscribing");
 
         if !self.subscribed_to_join {
-            client
-                .subscribe(Event::ActivityJoin, |args| args)
-                .map_err(|error| error.to_string())?;
+            client.subscribe(Event::ActivityJoin, |args| args)?;
             self.subscribed_to_join = true;
         }
         if !self.subscribed_to_join_request {
-            client
-                .subscribe(Event::ActivityJoinRequest, |args| args)
-                .map_err(|error| error.to_string())?;
+            client.subscribe(Event::ActivityJoinRequest, |args| args)?;
             self.subscribed_to_join_request = true;
         }
         Ok(())
@@ -282,6 +332,8 @@ impl PresenceSession {
     fn disconnect(&mut self) {
         self.subscribed_to_join = false;
         self.subscribed_to_join_request = false;
+        self.connection_epoch = None;
+        self.consecutive_failures = 0;
         if let Some(client) = self.client.take() {
             if let Err(error) = client.shutdown() {
                 eprintln!("[yummi discord] IPC shutdown failed: {error}");
@@ -324,7 +376,6 @@ async fn set_activity_with_startup_retry(
                     sleep(DISCORD_STARTUP_RETRY_DELAY).await;
                     continue;
                 }
-                run_presence_blocking(|| session.disconnect());
                 return Err(
                     "Discord IPC 연결 준비 시간 초과 — Discord 실행 여부를 확인하세요".to_string(),
                 );
@@ -349,14 +400,18 @@ impl PresenceIpc {
                 (None, None) => false,
                 _ => true,
             };
-            if changed { *previous = snapshot; }
+            if changed {
+                *previous = snapshot;
+            }
             changed
         });
     }
 }
 
 fn queue_close_join_request(ipc: &PresenceIpc, user_id: u64) -> Result<(), String> {
-    ipc.close_requests.try_send(user_id).map_err(|error| format!("Discord IPC close queue: {error}"))
+    ipc.close_requests
+        .try_send(user_id)
+        .map_err(|error| format!("Discord IPC close queue: {error}"))
 }
 
 fn snapshot_retry_pending(error: &Option<String>, retry_at: Instant) -> bool {
@@ -377,8 +432,12 @@ async fn run_presence_ipc_worker(
     let mut delayed_phase_republish_at: Option<Instant> = None;
     let mut delayed_phase_key: Option<String> = None;
     let mut last_slow_report: Option<Instant> = None;
+    let mut published_epoch: Option<u64> = None;
+    let mut next_publish_at = Instant::now();
     loop {
-        if *shutdown.borrow() { break; }
+        if *shutdown.borrow() {
+            break;
+        }
         let snapshot = snapshots.borrow_and_update().clone();
         let phase_changed = match (&last_snapshot, &snapshot) {
             (Some(previous), Some(current)) => previous.phase_key != current.phase_key,
@@ -391,8 +450,16 @@ async fn run_presence_ipc_worker(
             _ => true,
         };
         let now = Instant::now();
-        let should_retry = snapshot.is_some() && (!session.is_connected() || last_presence_error.is_some()) && now >= retry_at;
-        if snapshot.as_ref().is_none_or(|current| delayed_phase_key.as_deref() != Some(current.phase_key.as_str())) {
+        let epoch = session.client.as_ref().and_then(Client::connected_epoch);
+        let should_retry = snapshot.is_some()
+            && (!session.is_connected()
+                || epoch != published_epoch
+                || last_presence_error.is_some())
+            && now >= retry_at;
+        if snapshot
+            .as_ref()
+            .is_none_or(|current| delayed_phase_key.as_deref() != Some(current.phase_key.as_str()))
+        {
             delayed_phase_republish_at = None;
             delayed_phase_key = None;
         }
@@ -405,14 +472,22 @@ async fn run_presence_ipc_worker(
             });
 
         if (snapshot.is_none() && (changed || last_presence_error.is_some()))
-            || (now >= retry_at && (changed || should_retry || delayed_republish_due)) {
+            || (now >= retry_at
+                && now >= next_publish_at
+                && (changed || should_retry || delayed_republish_due))
+        {
             match snapshot.as_ref() {
                 Some(current) => {
                     let presence_started = Instant::now();
+                    next_publish_at = presence_started + DISCORD_MIN_PUBLISH_INTERVAL;
                     let presence_result =
                         set_activity_with_startup_retry(&mut session, current).await;
                     let presence_elapsed = presence_started.elapsed();
-                    if presence_elapsed >= SLOW_PRESENCE_SET_ACTIVITY && last_slow_report.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60)) {
+                    next_publish_at = Instant::now() + DISCORD_MIN_PUBLISH_INTERVAL;
+                    if presence_elapsed >= SLOW_PRESENCE_SET_ACTIVITY
+                        && last_slow_report
+                            .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60))
+                    {
                         last_slow_report = Some(Instant::now());
                         state
                             .report_diagnostic(
@@ -430,6 +505,8 @@ async fn run_presence_ipc_worker(
                     match presence_result {
                         Ok(()) => {
                             retry_at = Instant::now();
+                            published_epoch =
+                                session.client.as_ref().and_then(Client::connected_epoch);
                             if delayed_republish_due {
                                 state
                                     .record_flight(
@@ -454,6 +531,16 @@ async fn run_presence_ipc_worker(
                                     )
                                     .await;
                             }
+                            state
+                                .record_flight(
+                                    "discord_presence",
+                                    format!(
+                                        "activity_published phase={} elapsed_ms={}",
+                                        current.phase_key,
+                                        presence_elapsed.as_millis()
+                                    ),
+                                )
+                                .await;
                             if last_presence_error.take().is_some() {
                                 state
                                     .record_flight("discord_presence", "connection_recovered")
@@ -482,6 +569,8 @@ async fn run_presence_ipc_worker(
                 None => {
                     run_presence_blocking(|| session.clear());
                     last_presence_error = None;
+                    published_epoch = None;
+                    next_publish_at = Instant::now() + DISCORD_MIN_PUBLISH_INTERVAL;
                     delayed_phase_republish_at = None;
                     delayed_phase_key = None;
                 }
@@ -492,18 +581,20 @@ async fn run_presence_ipc_worker(
         }
 
         let next_wait = if snapshot_retry_pending(&last_presence_error, retry_at) {
-            retry_at.saturating_duration_since(Instant::now()).min(PRESENCE_POLL_INTERVAL)
+            retry_at
+                .saturating_duration_since(Instant::now())
+                .min(PRESENCE_POLL_INTERVAL)
         } else if session.is_connected() {
             delayed_phase_republish_at
                 .map(|at| {
-                    at.saturating_duration_since(Instant::now())
+                    at.max(next_publish_at)
+                        .saturating_duration_since(Instant::now())
                         .min(PRESENCE_POLL_INTERVAL)
                 })
                 .unwrap_or(PRESENCE_POLL_INTERVAL)
         } else {
             PRESENCE_POLL_INTERVAL
         };
-
 
         tokio::select! {
             _ = sleep(next_wait) => {}
@@ -526,9 +617,16 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
     let mut join_resolution_receiver = state.discord_join_resolution_receiver();
     let (snapshot_tx, snapshot_rx) = watch::channel(None);
     let (close_tx, close_rx) = mpsc::channel(128);
-    let mut session = PresenceIpc { snapshots: snapshot_tx, close_requests: close_tx };
+    let mut session = PresenceIpc {
+        snapshots: snapshot_tx,
+        close_requests: close_tx,
+    };
     let ipc_worker = tokio::spawn(run_presence_ipc_worker(
-        app.clone(), state.clone(), PresenceSession::new(join_sender, join_request_sender), snapshot_rx, close_rx,
+        app.clone(),
+        state.clone(),
+        PresenceSession::new(join_sender, join_request_sender),
+        snapshot_rx,
+        close_rx,
     ));
     let request_party = PresenceParty {
         id: format!("yummi-presence-{}", Uuid::new_v4()),
@@ -539,6 +637,7 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
     let mut champion_summary: Option<Value> = None;
     let mut pending_join_requests: HashMap<u64, PendingJoinRequest> = HashMap::new();
     let mut next_match_context_refresh = Instant::now();
+    let mut game_clock = PresenceGameClock::default();
 
     loop {
         if *shutdown.borrow() {
@@ -597,7 +696,7 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
                 .await;
         }
 
-        let snapshot = detect_presence(
+        let mut snapshot = detect_presence(
             &state,
             &config,
             &mut champion_summary,
@@ -605,6 +704,29 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
             match_join_url,
         )
         .await;
+        if let Some(current) = snapshot.as_mut() {
+            if matches!(
+                current.phase_key.as_str(),
+                "InProgress" | "Reconnect" | "GameStart"
+            ) {
+                current.started_at_ms =
+                    game_clock.observe(current.game_id.as_deref(), current.started_at_ms);
+                if current.game_id.is_none() {
+                    current.game_id = game_clock.game_id.clone();
+                }
+            } else if matches!(
+                current.phase_key.as_str(),
+                "Lobby"
+                    | "Matchmaking"
+                    | "ReadyCheck"
+                    | "ChampSelect"
+                    | "EndOfGame"
+                    | "PreEndOfGame"
+                    | "WaitingForStats"
+            ) {
+                game_clock = PresenceGameClock::default();
+            }
+        }
         let context_refresh_now = Instant::now();
         if snapshot.is_some() {
             if context_refresh_now >= next_match_context_refresh {
@@ -1299,6 +1421,7 @@ fn phase_snapshot(
 
     Some(PresenceSnapshot {
         phase_key: phase.to_string(),
+        game_id: None,
         details: details.into(),
         state: "League of Legends".into(),
         started_at_ms: None,
@@ -1378,6 +1501,9 @@ fn in_progress_snapshot(
 
     PresenceSnapshot {
         phase_key: "InProgress".into(),
+        game_id: gameflow_session
+            .and_then(|value| value.pointer("/gameData/gameId"))
+            .and_then(presence_game_id),
         details,
         state,
         started_at_ms: elapsed_seconds.and_then(activity_started_at_ms),
@@ -1388,6 +1514,19 @@ fn in_progress_snapshot(
         assets,
     }
 }
+
+fn presence_game_id(value: &Value) -> Option<String> {
+    let id = value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|n| n.to_string()))?;
+    (!id.is_empty() && id != "0" && id.len() <= 32 && id.bytes().all(|c| c.is_ascii_digit()))
+        .then_some(id)
+}
+
+#[path = "presence_clock.rs"]
+mod presence_clock;
+use presence_clock::PresenceGameClock;
 
 fn queue_id_from_gameflow(session: &Value) -> Option<i64> {
     [
