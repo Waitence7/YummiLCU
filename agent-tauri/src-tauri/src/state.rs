@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
@@ -22,23 +22,6 @@ static DIAGNOSTIC_DISK_IO: crate::blocking_io::BlockingIo = crate::blocking_io::
 const DIAGNOSTIC_DISK_TIMEOUT: Duration = Duration::from_secs(8);
 
 const MAX_AUTO_LOG_SOURCE_BYTES: usize = 128 * 1024;
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InstalledReleaseMetadata {
-    version: Option<String>,
-    release_label: Option<String>,
-    channel: Option<String>,
-    build_id: Option<String>,
-    commit: Option<String>,
-}
-
-fn installed_release_metadata() -> Option<InstalledReleaseMetadata> {
-    let executable = std::env::current_exe().ok()?;
-    let path = executable.parent()?.join(".yummi-release.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
 
 use crate::{
     config::Config,
@@ -87,7 +70,7 @@ where
 
 impl UiState {
     fn new(config: Config) -> Self {
-        let installed = installed_release_metadata();
+        let installed = crate::release_identity::current();
         Self {
             status: "연결 시작 → Discord 로그인".into(),
             relay: false,
@@ -99,42 +82,11 @@ impl UiState {
             logs: VecDeque::new(),
             oauth_pending: false,
             update_message: None,
-            app_version: installed
-                .as_ref()
-                .and_then(|meta| meta.version.clone())
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
-            release_label: installed
-                .as_ref()
-                .and_then(|meta| meta.release_label.clone())
-                .unwrap_or_else(|| {
-                    option_env!("YUMMI_AGENT_RELEASE_LABEL")
-                        .unwrap_or(env!("CARGO_PKG_VERSION"))
-                        .into()
-                }),
-            release_channel: installed
-                .as_ref()
-                .and_then(|meta| meta.channel.clone())
-                .unwrap_or_else(|| {
-                    option_env!("YUMMI_AGENT_RELEASE_CHANNEL")
-                        .unwrap_or("stable")
-                        .into()
-                }),
-            build_id: installed
-                .as_ref()
-                .and_then(|meta| meta.build_id.clone())
-                .unwrap_or_else(|| {
-                    option_env!("YUMMI_AGENT_BUILD_ID")
-                        .unwrap_or("local")
-                        .into()
-                }),
-            git_commit: installed
-                .as_ref()
-                .and_then(|meta| meta.commit.clone())
-                .unwrap_or_else(|| {
-                    option_env!("YUMMI_AGENT_GIT_COMMIT")
-                        .unwrap_or("unknown")
-                        .into()
-                }),
+            app_version: installed.app_version,
+            release_label: installed.release_label,
+            release_channel: installed.release_channel,
+            build_id: installed.build_id,
+            git_commit: installed.git_commit,
             downloaded_at: installed_at(),
             config,
         }

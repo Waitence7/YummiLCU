@@ -614,11 +614,8 @@ pub(crate) struct UnexpectedErrorReport {
     component: &'static str,
     code: &'static str,
     summary: String,
-    app_version: &'static str,
-    release_label: &'static str,
-    release_channel: &'static str,
-    build_id: &'static str,
-    git_commit: &'static str,
+    #[serde(flatten)]
+    release: crate::release_identity::ReleaseIdentity,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -630,11 +627,8 @@ pub(crate) struct AgentDiagnosticReport {
     category: &'static str,
     code: &'static str,
     detail: String,
-    app_version: &'static str,
-    release_label: &'static str,
-    release_channel: &'static str,
-    build_id: &'static str,
-    git_commit: &'static str,
+    #[serde(flatten)]
+    release: crate::release_identity::ReleaseIdentity,
 }
 
 impl AgentDiagnosticReport {
@@ -654,12 +648,7 @@ impl AgentDiagnosticReport {
             category,
             code,
             detail,
-            app_version: env!("CARGO_PKG_VERSION"),
-            release_label: option_env!("YUMMI_AGENT_RELEASE_LABEL")
-                .unwrap_or(env!("CARGO_PKG_VERSION")),
-            release_channel: option_env!("YUMMI_AGENT_RELEASE_CHANNEL").unwrap_or("stable"),
-            build_id: option_env!("YUMMI_AGENT_BUILD_ID").unwrap_or("local"),
-            git_commit: option_env!("YUMMI_AGENT_GIT_COMMIT").unwrap_or("unknown"),
+            release: crate::release_identity::current(),
         }
     }
 }
@@ -674,11 +663,8 @@ pub(crate) struct AgentLogChunk {
     chunk_index: u32,
     chunk_count: u32,
     content: String,
-    app_version: &'static str,
-    release_label: &'static str,
-    release_channel: &'static str,
-    build_id: &'static str,
-    git_commit: &'static str,
+    #[serde(flatten)]
+    release: crate::release_identity::ReleaseIdentity,
 }
 
 impl AgentLogChunk {
@@ -701,12 +687,7 @@ impl AgentLogChunk {
             chunk_index,
             chunk_count,
             content,
-            app_version: env!("CARGO_PKG_VERSION"),
-            release_label: option_env!("YUMMI_AGENT_RELEASE_LABEL")
-                .unwrap_or(env!("CARGO_PKG_VERSION")),
-            release_channel: option_env!("YUMMI_AGENT_RELEASE_CHANNEL").unwrap_or("stable"),
-            build_id: option_env!("YUMMI_AGENT_BUILD_ID").unwrap_or("local"),
-            git_commit: option_env!("YUMMI_AGENT_GIT_COMMIT").unwrap_or("unknown"),
+            release: crate::release_identity::current(),
         }
     }
 }
@@ -720,11 +701,8 @@ pub(crate) struct UpdateDiagnosticReport {
     stage: &'static str,
     detail: String,
     target_version: Option<String>,
-    app_version: &'static str,
-    release_label: &'static str,
-    release_channel: &'static str,
-    build_id: &'static str,
-    git_commit: &'static str,
+    #[serde(flatten)]
+    release: crate::release_identity::ReleaseIdentity,
 }
 
 impl UpdateDiagnosticReport {
@@ -740,12 +718,7 @@ impl UpdateDiagnosticReport {
             stage,
             detail,
             target_version,
-            app_version: env!("CARGO_PKG_VERSION"),
-            release_label: option_env!("YUMMI_AGENT_RELEASE_LABEL")
-                .unwrap_or(env!("CARGO_PKG_VERSION")),
-            release_channel: option_env!("YUMMI_AGENT_RELEASE_CHANNEL").unwrap_or("stable"),
-            build_id: option_env!("YUMMI_AGENT_BUILD_ID").unwrap_or("local"),
-            git_commit: option_env!("YUMMI_AGENT_GIT_COMMIT").unwrap_or("unknown"),
+            release: crate::release_identity::current(),
         }
     }
 }
@@ -763,12 +736,7 @@ impl UnexpectedErrorReport {
             component,
             code,
             summary,
-            app_version: env!("CARGO_PKG_VERSION"),
-            release_label: option_env!("YUMMI_AGENT_RELEASE_LABEL")
-                .unwrap_or(env!("CARGO_PKG_VERSION")),
-            release_channel: option_env!("YUMMI_AGENT_RELEASE_CHANNEL").unwrap_or("stable"),
-            build_id: option_env!("YUMMI_AGENT_BUILD_ID").unwrap_or("local"),
-            git_commit: option_env!("YUMMI_AGENT_GIT_COMMIT").unwrap_or("unknown"),
+            release: crate::release_identity::current(),
         }
     }
 }
@@ -778,6 +746,8 @@ pub(crate) struct AgentHelloMessage {
     #[serde(rename = "type")]
     message_type: &'static str,
     version: &'static str,
+    #[serde(flatten)]
+    release: crate::release_identity::ReleaseIdentity,
     os: &'static str,
     lcu_ready: bool,
     protocol_version: u32,
@@ -800,6 +770,7 @@ impl AgentHelloMessage {
         Self {
             message_type: "agent_hello",
             version: env!("CARGO_PKG_VERSION"),
+            release: crate::release_identity::current(),
             os: "windows",
             lcu_ready,
             protocol_version: 1,
@@ -1101,6 +1072,8 @@ mod tests {
         assert_eq!(value["type"], "agent_hello");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["os"], "windows");
+        assert!(value["release_channel"].is_string());
+        assert!(value["release_identity_source"].is_string());
         assert_eq!(value["lcu_ready"], true);
         assert_eq!(value["protocol_version"], 1);
         assert_eq!(value["capabilities"]["command_result_v2"], true);
