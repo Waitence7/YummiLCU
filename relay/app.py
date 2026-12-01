@@ -42,9 +42,11 @@ from relay.connections import (
     AGENT_WS_SEND_TIMEOUT_SEC,
     ConnectionManager,
     log_champ_select_receipt,
+    _is_replay_live_game,
+    _is_unverified_live_spectator,
 )
 from relay.http_diagnostics import upstream_error_detail
-from relay.durable_failures import (IngestFailure, ack_alert, alert_worker, already_quarantined, finish_failure, retry_ready, clear_retry, defer_retry, retry_after_seconds)
+from relay.durable_failures import (alert_failure, IngestFailure, ack_alert, alert_worker, already_quarantined, finish_failure, retry_ready, clear_retry, defer_retry, retry_after_seconds)
 from relay.lcu_linked import (
     is_lcu_linked,
     lcu_agent_version_map,
@@ -3692,6 +3694,22 @@ def _should_accept_agent_error(discord_id: int, report: dict[str, Any]) -> bool:
     return True
 
 
+async def _queue_spectator_watch_alert(r, conn, uid, payload, event_id=None):
+    stage = payload.get("stage")
+    if stage not in {"live_game", "champ_select", "gameflow"}:
+        stage = "unknown"
+    reason = payload.get("reason")
+    if reason not in {"empty_response", "watch_unavailable", "legacy_unverified"}:
+        reason = "legacy_unverified"
+    version = payload.get("agent_version")
+    version = version[:64] if isinstance(version, str) else "unknown"
+    return await alert_failure(
+        r, conn, uid, "spectator_watch_unknown", event_id, {},
+        IngestFailure(None, f"stage={stage}; reason={reason}; agent_version={version}; /lol-gameflow/v1/watch"),
+        quarantined=False,
+    )
+
+
 async def _handle_agent_message(
     websocket: WebSocket,
     conn: ConnectionManager,
@@ -3797,6 +3815,29 @@ async def _handle_agent_message(
                 websocket, conn, json.dumps(replay, separators=(",", ":"))
             )
         return
+    if msg_type == "spectator_watch_unknown":
+        discord_id = conn.discord_id_for_ws(websocket)
+        payload = data.get("data")
+        if discord_id is None or not isinstance(payload, dict):
+            return
+        event_id = _relay_event_id(data)
+        if await _queue_spectator_watch_alert(websocket.app.state.redis, conn, discord_id, payload, event_id):
+            await _ack_agent_event(websocket, event_id)
+        return
+
+    if msg_type in _LCU_DATA_MESSAGE_TYPES - {"match_rofl", "live_game_update"}:
+        payload = data.get("payload", data.get("data"))
+        if isinstance(payload, dict):
+            replay = _is_replay_live_game(payload)
+            unknown = msg_type == "champ_select_update" and _is_unverified_live_spectator(payload)
+            if replay or unknown:
+                if unknown and not replay:
+                    uid = conn.discord_id_for_ws(websocket)
+                    if uid is not None:
+                        await _queue_spectator_watch_alert(websocket.app.state.redis, conn, uid, {"stage": "champ_select"})
+                await _ack_agent_event(websocket, _relay_event_id(data))
+                return
+
     if msg_type in _LCU_DATA_MESSAGE_TYPES:
         discord_id = conn.discord_id_for_ws(websocket)
         payload = data.get("payload", data.get("data"))
@@ -4696,6 +4737,19 @@ async def _handle_agent_message(
 
         full_state = prepared.get("state")
         if not isinstance(full_state, dict):
+            return
+
+        replay = _is_replay_live_game(full_state)
+        unknown = _is_unverified_live_spectator(full_state)
+        if replay or unknown:
+            if unknown and not replay:
+                await _queue_spectator_watch_alert(r, conn, discord_id, {"stage": "live_game"})
+            if prepared.get("legacy") is not True:
+                await _commit_live_delta_state(r, discord_id, prepared["stream_id"], prepared["seq"], full_state)
+                await r.delete(_live_delta_api_block_key(discord_id, prepared["stream_id"]))
+            await clear_retry(r, discord_id, "live_game_update", event_id)
+            await conn.forward_live_game_update(discord_id, full_state)
+            await _ack_agent_event(websocket, event_id)
             return
 
         if not await retry_ready(r, discord_id, "live_game_update", event_id):

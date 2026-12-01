@@ -100,6 +100,8 @@ pub(crate) struct LcuEventPoller {
     lockfile_available: Option<bool>,
     lcu_available: Option<bool>,
     live_client_available: Option<bool>,
+    live_observer_unverified: bool,
+    last_watch_unknown_alert: Option<Instant>,
     live_events_available: Option<bool>,
     live_game_id: Option<String>,
     authoritative_game_id: Option<String>,
@@ -535,6 +537,267 @@ impl LcuEventPoller {
         }
     }
 
+    async fn poll_pending_rofl(&mut self, client: &LcuClient, events: &mut Vec<(&'static str, Value)>) {
+        if let Some(hint) = self.rofl_match_hint.clone() {
+            if self.rofl_sent_game_id.as_deref() != Some(hint.game_id.as_str()) {
+                if self.rofl_upload_authorized_game_id.as_deref() != Some(hint.game_id.as_str()) {
+                    if self.rofl_preflight_requested_game_id.as_deref()
+                        != Some(hint.game_id.as_str())
+                    {
+                        self.rofl_preflight_requested_game_id = Some(hint.game_id.clone());
+                        events.push((
+                            "match_rofl_candidate",
+                            json!({"gameId": hint.game_id.clone()}),
+                        ));
+                        self.diagnostic(format!(
+                            "ROFL 서버 필요 여부 확인 요청: game_id={}",
+                            hint.game_id
+                        ));
+                    }
+                } else {
+                    if self.rofl_download_requested_game_id.as_deref()
+                        != Some(hint.game_id.as_str())
+                    {
+                        let precheck_hint = hint.clone();
+                        let preexisting = timeout(
+                            ROFL_PARSE_TIMEOUT,
+                            tokio::task::spawn_blocking(move || {
+                                find_existing_replay_path(&precheck_hint)
+                            }),
+                        )
+                        .await;
+
+                        let mut safe_auto_delete = false;
+                        let should_request_download = match preexisting {
+                            Ok(Ok(Ok(Some(path)))) => {
+                                self.rofl_download_requested_game_id = Some(hint.game_id.clone());
+                                self.rofl_auto_download_owned_game_id = None;
+                                self.diagnostic(format!(
+                                "기존 ROFL 감지 — 사용자 파일 보호, 자동 다운로드/삭제 생략: game_id={} file={}",
+                                hint.game_id,
+                                path.file_name()
+                                    .and_then(|value| value.to_str())
+                                    .unwrap_or("replay.rofl")
+                            ));
+                                false
+                            }
+                            Ok(Ok(Ok(None))) => {
+                                safe_auto_delete = true;
+                                true
+                            }
+                            Ok(Ok(Err(error))) => {
+                                self.diagnostic(format!(
+                                "ROFL 기존 파일 확인 실패 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={} error={error}",
+                                hint.game_id
+                            ));
+                                true
+                            }
+                            Ok(Err(error)) => {
+                                self.diagnostic(format!(
+                                "ROFL 기존 파일 확인 worker 실패 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={} error={error}",
+                                hint.game_id
+                            ));
+                                true
+                            }
+                            Err(_) => {
+                                self.diagnostic(format!(
+                                "ROFL 기존 파일 확인 시간 초과 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={}",
+                                hint.game_id
+                            ));
+                                true
+                            }
+                        };
+
+                        if should_request_download {
+                            let endpoint =
+                                format!("/lol-replays/v1/rofls/{}/download/graceful", hint.game_id);
+                            let context_data = json!({
+                                "componentType": ROFL_DOWNLOAD_COMPONENT_TYPE,
+                            });
+                            match client
+                            .request(Method::POST, &endpoint, Some(context_data))
+                            .await
+                        {
+                            Ok(_) => {
+                                self.rofl_download_requested_game_id = Some(hint.game_id.clone());
+                                self.rofl_auto_download_owned_game_id =
+                                    safe_auto_delete.then(|| hint.game_id.clone());
+                                self.diagnostic(format!(
+                                    "LCU ROFL 다운로드 요청 완료: game_id={} auto_cleanup={}",
+                                    hint.game_id,
+                                    if safe_auto_delete { "eligible" } else { "disabled" }
+                                ));
+                            }
+                            Err(error) => self.diagnostic(format!(
+                                "LCU ROFL 다운로드 요청 실패(다음 poll에서 재시도): game_id={} error={error}",
+                                hint.game_id
+                            )),
+                        }
+                        }
+                    }
+
+                    let should_attempt_rofl = self
+                        .last_rofl_attempt
+                        .is_none_or(|last| last.elapsed() >= ROFL_RECOVERY_RETRY_INTERVAL);
+                    if should_attempt_rofl {
+                        self.last_rofl_attempt = Some(Instant::now());
+                        self.rofl_attempt_count = self.rofl_attempt_count.saturating_add(1);
+                        let attempt = self.rofl_attempt_count;
+                        let game_id = hint.game_id.clone();
+
+                        if self.rofl_file_ready_game_id.as_deref() != Some(game_id.as_str()) {
+                            let worker_hint = hint.clone();
+                            let discovered = timeout(
+                                ROFL_PARSE_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    collect_replay_file(&worker_hint)
+                                }),
+                            )
+                            .await;
+                            match discovered {
+                                Ok(Ok(Ok(Some(file)))) => {
+                                    let file_name = file
+                                        .path
+                                        .file_name()
+                                        .and_then(|value| value.to_str())
+                                        .unwrap_or("replay.rofl")
+                                        .to_owned();
+                                    let file_path = file.path.to_string_lossy().into_owned();
+                                    if let Err(error) =
+                                        crate::recording::link_rofl(&game_id, &file_path)
+                                    {
+                                        crate::diagnostics::write_bootstrap_error(&format!(
+                                            "recording_rofl_link_failed game_id={game_id} error={error}"
+                                        ));
+                                    }
+                                    let delete_after_upload =
+                                        self.rofl_auto_download_owned_game_id.as_deref()
+                                            == Some(game_id.as_str())
+                                            && file.modified_at_ms.is_some();
+                                    events.push((
+                                        "match_rofl_file_ready",
+                                        json!({
+                                            "gameId": game_id,
+                                            "path": file_path,
+                                            "fileName": file_name,
+                                            "fileSize": file.size,
+                                            "fileModifiedAtMs": file.modified_at_ms,
+                                            "deleteAfterUpload": delete_after_upload,
+                                        }),
+                                    ));
+                                    self.rofl_file_ready_game_id = Some(game_id.clone());
+                                    self.diagnostic(format!(
+                                    "ROFL 원본 준비 완료, 웹 업로드 시작: game_id={game_id} file_bytes={} attempts={attempt}",
+                                    file.size
+                                ));
+                                }
+                                Ok(Ok(Ok(None))) => {
+                                    if attempt == 1 || attempt % 4 == 0 {
+                                        self.diagnostic(format!(
+                                        "ROFL 다운로드 파일 대기 중: game_id={game_id} attempt={attempt}"
+                                    ));
+                                    }
+                                }
+                                Ok(Ok(Err(error))) => {
+                                    self.diagnostic(format!(
+                                    "ROFL 파일 아직 준비되지 않음: game_id={game_id} attempt={attempt} error={error}"
+                                ));
+                                }
+                                Ok(Err(error)) => {
+                                    self.diagnostic(format!(
+                                    "ROFL 파일 탐색 worker 실패: game_id={game_id} attempt={attempt} error={error}"
+                                ));
+                                }
+                                Err(_) => {
+                                    self.diagnostic(format!(
+                                    "ROFL 파일 탐색 시간 초과: game_id={game_id} attempt={attempt}"
+                                ));
+                                }
+                            }
+                        } else {
+                            // The original file has already been handed to the upload task.
+                            // Agent-side semantic extraction is intentionally secondary so it
+                            // cannot delay the browser's richer ROFL analysis pipeline.
+                            let worker_hint = hint.clone();
+                            let parsed = timeout(
+                                ROFL_PARSE_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    collect_replay_bundle(&worker_hint)
+                                }),
+                            )
+                            .await;
+                            match parsed {
+                            Ok(Ok(Ok(Some(bundle)))) if !bundle.events.is_empty() => {
+                                let event_count = bundle.events.len();
+                                for payload in bundle.events {
+                                    events.push(("match_rofl", payload));
+                                }
+                                self.rofl_sent_game_id = Some(game_id.clone());
+                                self.diagnostic(format!(
+                                    "ROFL Agent 부가 분석 완료: game_id={game_id} events={event_count} attempts={attempt}"
+                                ));
+                            }
+                            Ok(Ok(Ok(Some(_)))) => self.diagnostic(format!(
+                                "ROFL Agent 부가 분석 결과가 비어 있음: game_id={game_id} attempt={attempt}"
+                            )),
+                            Ok(Ok(Ok(None))) => self.diagnostic(format!(
+                                "ROFL Agent 부가 분석 중 파일 재탐색 실패: game_id={game_id} attempt={attempt}"
+                            )),
+                            Ok(Ok(Err(error))) => self.diagnostic(format!(
+                                "ROFL Agent 부가 분석 실패: game_id={game_id} attempt={attempt} error={error}"
+                            )),
+                            Ok(Err(error)) => self.diagnostic(format!(
+                                "ROFL Agent 부가 분석 worker 실패: game_id={game_id} attempt={attempt} error={error}"
+                            )),
+                            Err(_) => self.diagnostic(format!(
+                                "ROFL Agent 부가 분석 시간 초과: game_id={game_id} attempt={attempt}"
+                            )),
+                        }
+                        }
+                    }
+                }
+
+                if self
+                    .rofl_recovery_started_at
+                    .is_some_and(|started| started.elapsed() > ROFL_POSTGAME_RECOVERY_GRACE)
+                    && self.rofl_sent_game_id.as_deref() != Some(hint.game_id.as_str())
+                {
+                    self.diagnostic(format!(
+                        "ROFL 수집 시간 초과: game_id={} attempts={} grace_sec={}",
+                        hint.game_id,
+                        self.rofl_attempt_count,
+                        ROFL_POSTGAME_RECOVERY_GRACE.as_secs()
+                    ));
+                    self.rofl_match_hint = None;
+                    self.rofl_preflight_requested_game_id = None;
+                    self.rofl_upload_authorized_game_id = None;
+                    self.rofl_file_ready_game_id = None;
+                    self.rofl_download_requested_game_id = None;
+                    self.rofl_auto_download_owned_game_id = None;
+                    self.rofl_recovery_started_at = None;
+                    self.last_rofl_attempt = None;
+                    self.rofl_attempt_count = 0;
+                }
+            }
+        }
+
+    }
+
+    fn report_watch_unknown(&mut self, stage: &'static str, phase: Option<&str>, events: &mut Vec<(&'static str, Value)>) {
+        if phase.is_some_and(replay_watch_phase_is_active) || live_spectator_watch_confirmed(phase) {
+            return;
+        }
+        if self.last_watch_unknown_alert.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.last_watch_unknown_alert = Some(Instant::now());
+        events.push(("spectator_watch_unknown", json!({
+            "stage": stage,
+            "reason": if phase.is_some() { "empty_response" } else { "watch_unavailable" },
+            "agent_version": env!("CARGO_PKG_VERSION"),
+        })));
+    }
+
     pub(crate) async fn poll(
         &mut self,
         config: &Config,
@@ -595,91 +858,89 @@ impl LcuEventPoller {
                         if let Some(mut payload) =
                             live_game_payload(&value, live_events_response.as_ref())
                         {
-                            if payload.get("client_mode").and_then(Value::as_str)
-                                == Some("spectator")
-                            {
-                                if let Some(watch_phase) =
-                                    self.live_replay_watch_phase(config).await
-                                {
-                                    if replay_watch_phase_is_active(&watch_phase) {
-                                        payload["replay_mode"] = Value::Bool(true);
-                                        payload["replay_watch_phase"] =
-                                            Value::String(watch_phase.clone());
-                                        if self.schema_warnings.insert("live_replay_detected") {
-                                            self.diagnostic(format!(
-                                                "Live Client replay 데이터 감지: watch_phase={watch_phase}; SSOT 전달 차단 대상"
-                                            ));
-                                        }
-                                    } else {
-                                        self.schema_warnings.remove("live_replay_detected");
-                                    }
-                                }
+                            let spectator = payload.get("client_mode").and_then(Value::as_str) == Some("spectator");
+                            let watch_phase = if spectator { self.live_replay_watch_phase(config).await } else { None };
+                            let allow_live = !spectator || live_spectator_watch_confirmed(watch_phase.as_deref());
+                            self.live_observer_unverified = !allow_live;
+                            if spectator && allow_live {
+                                payload["replay_mode"] = Value::Bool(false);
+                                payload["replay_watch_phase"] = json!("None");
                             }
-                            apply_authoritative_live_game_id(
-                                &mut payload,
-                                self.authoritative_game_id.as_deref(),
-                            );
-                            let game_id = json_scalar_id(payload.pointer("/game/id"))
-                                .unwrap_or_else(|| "unknown".into());
-                            let supported_custom = self.custom_game_id.as_deref() == Some(game_id.as_str())
-                                && payload.get("client_mode").and_then(Value::as_str) == Some("player")
-                                && payload.get("replay_mode").and_then(Value::as_bool) != Some(true)
-                                && match (payload.pointer("/game/mode").and_then(Value::as_str),
-                                          payload.pointer("/game/map_number").and_then(Value::as_i64)) {
-                                    (Some("CLASSIC"), Some(11)) => true,
-                                    (Some("ARAM" | "KIWI" | "ARAM_MAYHEM"), Some(12)) => true,
-                                    _ => false,
-                                };
-                            let custom_discovery = supported_custom;
-                            if supported_custom {
-                                payload["game"]["game_type"] = json!("CUSTOM_GAME");
-                                if let Some(active) = value.get("activePlayer") {
-                                    let riot = active.get("riotId").and_then(Value::as_str)
-                                        .filter(|id| id.contains('#')).map(str::to_owned)
-                                        .or_else(|| league_presence_riot_id(active))
-                                        .or_else(|| payload.get("active_player_riot_id").and_then(Value::as_str).map(str::to_owned))
-                                        .or_else(|| self.custom_active_riot_id.clone());
-                                    if let Some(riot) = riot {
-                                        payload["active_player_riot_id"] = json!(riot);
-                                    }
-                                }
-                            }
-                            if custom_discovery {
-                                payload["custom_discovery"] = Value::Bool(true);
-                            }
-                            let partial = payload.get("participants").and_then(Value::as_array)
-                                .is_some_and(|rows| rows.len() != LIVE_GAME_PARTICIPANT_COUNT);
-                            if (!partial && self.live_game_polling.unwrap_or(true)) || custom_discovery {
-
-                                if self.live_game_id.as_deref() != Some(game_id.as_str()) {
-                                    self.live_game = None;
-                                    self.live_game_state = None;
-                                    self.live_stream_id = None;
-                                    self.live_seq = 0;
-                                    self.live_respawn_samples.clear();
-                                    self.diagnostic(format!(
-                                        "관전 게임 감지: game_id={game_id}, 참가자={}명, 이벤트={}건",
-                                        payload
-                                            .get("participants")
-                                            .and_then(Value::as_array)
-                                            .map_or(0, Vec::len),
-                                        payload
-                                            .get("events")
-                                            .and_then(Value::as_array)
-                                            .map_or(0, Vec::len),
-                                    ));
-                                    self.live_game_id = Some(game_id);
-                                }
-                                push_live_game_changed(
-                                    &mut self.live_game,
-                                    &mut self.live_game_state,
-                                    &mut self.live_stream_id,
-                                    &mut self.live_seq,
-                                    self.live_game_delta_enabled,
-                                    live_game_fingerprint(&payload, &mut self.live_respawn_samples),
-                                    payload,
-                                    &mut events,
+                            if !allow_live {
+                                self.report_watch_unknown("live_game", watch_phase.as_deref(), &mut events);
+                                self.live_game = None;
+                                self.live_game_state = None;
+                                self.live_stream_id = None;
+                                self.live_seq = 0;
+                                self.live_game_id = None;
+                                self.live_respawn_samples.clear();
+                            } else {
+                                apply_authoritative_live_game_id(
+                                    &mut payload,
+                                    self.authoritative_game_id.as_deref(),
                                 );
+                                let game_id = json_scalar_id(payload.pointer("/game/id"))
+                                    .unwrap_or_else(|| "unknown".into());
+                                let supported_custom = self.custom_game_id.as_deref() == Some(game_id.as_str())
+                                    && payload.get("client_mode").and_then(Value::as_str) == Some("player")
+                                    && payload.get("replay_mode").and_then(Value::as_bool) != Some(true)
+                                    && match (payload.pointer("/game/mode").and_then(Value::as_str),
+                                              payload.pointer("/game/map_number").and_then(Value::as_i64)) {
+                                        (Some("CLASSIC"), Some(11)) => true,
+                                        (Some("ARAM" | "KIWI" | "ARAM_MAYHEM"), Some(12)) => true,
+                                        _ => false,
+                                    };
+                                let custom_discovery = supported_custom;
+                                if supported_custom {
+                                    payload["game"]["game_type"] = json!("CUSTOM_GAME");
+                                    if let Some(active) = value.get("activePlayer") {
+                                        let riot = active.get("riotId").and_then(Value::as_str)
+                                            .filter(|id| id.contains('#')).map(str::to_owned)
+                                            .or_else(|| league_presence_riot_id(active))
+                                            .or_else(|| payload.get("active_player_riot_id").and_then(Value::as_str).map(str::to_owned))
+                                            .or_else(|| self.custom_active_riot_id.clone());
+                                        if let Some(riot) = riot {
+                                            payload["active_player_riot_id"] = json!(riot);
+                                        }
+                                    }
+                                }
+                                if custom_discovery {
+                                    payload["custom_discovery"] = Value::Bool(true);
+                                }
+                                let partial = payload.get("participants").and_then(Value::as_array)
+                                    .is_some_and(|rows| rows.len() != LIVE_GAME_PARTICIPANT_COUNT);
+                                if (!partial && self.live_game_polling.unwrap_or(true)) || custom_discovery {
+
+                                    if self.live_game_id.as_deref() != Some(game_id.as_str()) {
+                                        self.live_game = None;
+                                        self.live_game_state = None;
+                                        self.live_stream_id = None;
+                                        self.live_seq = 0;
+                                        self.live_respawn_samples.clear();
+                                        self.diagnostic(format!(
+                                            "관전 게임 감지: game_id={game_id}, 참가자={}명, 이벤트={}건",
+                                            payload
+                                                .get("participants")
+                                                .and_then(Value::as_array)
+                                                .map_or(0, Vec::len),
+                                            payload
+                                                .get("events")
+                                                .and_then(Value::as_array)
+                                                .map_or(0, Vec::len),
+                                        ));
+                                        self.live_game_id = Some(game_id);
+                                    }
+                                    push_live_game_changed(
+                                        &mut self.live_game,
+                                        &mut self.live_game_state,
+                                        &mut self.live_stream_id,
+                                        &mut self.live_seq,
+                                        self.live_game_delta_enabled,
+                                        live_game_fingerprint(&payload, &mut self.live_respawn_samples),
+                                        payload,
+                                        &mut events,
+                                    );
+                                }
                             }
                         } else {
                             self.live_game = None;
@@ -694,6 +955,7 @@ impl LcuEventPoller {
                             self.diagnostic(format!("Live Client Data API 응답 없음: {error}"));
                         }
                         self.live_client_available = Some(false);
+                        self.live_observer_unverified = false;
                         self.live_game_id = None;
                         self.live_game = None;
                         self.live_game_state = None;
@@ -801,6 +1063,21 @@ impl LcuEventPoller {
             };
             self.online_presence_shared = riot_id.is_some();
             events.push(("league_presence_update", json!({"online": riot_id.is_some(), "riot_id": riot_id})));
+        }
+        let watch_phase = client.gameflow_watch_phase().await.ok().flatten();
+        if watch_phase.as_deref().is_some_and(replay_watch_phase_is_active)
+            || (self.live_observer_unverified && !live_spectator_watch_confirmed(watch_phase.as_deref()))
+        {
+            self.report_watch_unknown("gameflow", watch_phase.as_deref(), &mut events);
+            self.live_game = None;
+            self.live_game_state = None;
+            self.live_stream_id = None;
+            self.live_seq = 0;
+            self.live_game_id = None;
+            self.live_respawn_samples.clear();
+            events.retain(|(kind, _)| *kind != "live_game_update");
+            self.poll_pending_rofl(&client, &mut events).await;
+            return events;
         }
         let previous_phase = self.gameflow.clone();
         if previous_phase.as_deref() != Some(phase.as_str()) {
@@ -1092,248 +1369,7 @@ impl LcuEventPoller {
             self.clear_eog_recovery();
         }
 
-        if let Some(hint) = self.rofl_match_hint.clone() {
-            if self.rofl_sent_game_id.as_deref() != Some(hint.game_id.as_str()) {
-                if self.rofl_upload_authorized_game_id.as_deref() != Some(hint.game_id.as_str()) {
-                    if self.rofl_preflight_requested_game_id.as_deref()
-                        != Some(hint.game_id.as_str())
-                    {
-                        self.rofl_preflight_requested_game_id = Some(hint.game_id.clone());
-                        events.push((
-                            "match_rofl_candidate",
-                            json!({"gameId": hint.game_id.clone()}),
-                        ));
-                        self.diagnostic(format!(
-                            "ROFL 서버 필요 여부 확인 요청: game_id={}",
-                            hint.game_id
-                        ));
-                    }
-                } else {
-                    if self.rofl_download_requested_game_id.as_deref()
-                        != Some(hint.game_id.as_str())
-                    {
-                        let precheck_hint = hint.clone();
-                        let preexisting = timeout(
-                            ROFL_PARSE_TIMEOUT,
-                            tokio::task::spawn_blocking(move || {
-                                find_existing_replay_path(&precheck_hint)
-                            }),
-                        )
-                        .await;
-
-                        let mut safe_auto_delete = false;
-                        let should_request_download = match preexisting {
-                            Ok(Ok(Ok(Some(path)))) => {
-                                self.rofl_download_requested_game_id = Some(hint.game_id.clone());
-                                self.rofl_auto_download_owned_game_id = None;
-                                self.diagnostic(format!(
-                                "기존 ROFL 감지 — 사용자 파일 보호, 자동 다운로드/삭제 생략: game_id={} file={}",
-                                hint.game_id,
-                                path.file_name()
-                                    .and_then(|value| value.to_str())
-                                    .unwrap_or("replay.rofl")
-                            ));
-                                false
-                            }
-                            Ok(Ok(Ok(None))) => {
-                                safe_auto_delete = true;
-                                true
-                            }
-                            Ok(Ok(Err(error))) => {
-                                self.diagnostic(format!(
-                                "ROFL 기존 파일 확인 실패 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={} error={error}",
-                                hint.game_id
-                            ));
-                                true
-                            }
-                            Ok(Err(error)) => {
-                                self.diagnostic(format!(
-                                "ROFL 기존 파일 확인 worker 실패 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={} error={error}",
-                                hint.game_id
-                            ));
-                                true
-                            }
-                            Err(_) => {
-                                self.diagnostic(format!(
-                                "ROFL 기존 파일 확인 시간 초과 — 자동 삭제 비활성 상태로 다운로드 계속: game_id={}",
-                                hint.game_id
-                            ));
-                                true
-                            }
-                        };
-
-                        if should_request_download {
-                            let endpoint =
-                                format!("/lol-replays/v1/rofls/{}/download/graceful", hint.game_id);
-                            let context_data = json!({
-                                "componentType": ROFL_DOWNLOAD_COMPONENT_TYPE,
-                            });
-                            match client
-                            .request(Method::POST, &endpoint, Some(context_data))
-                            .await
-                        {
-                            Ok(_) => {
-                                self.rofl_download_requested_game_id = Some(hint.game_id.clone());
-                                self.rofl_auto_download_owned_game_id =
-                                    safe_auto_delete.then(|| hint.game_id.clone());
-                                self.diagnostic(format!(
-                                    "LCU ROFL 다운로드 요청 완료: game_id={} auto_cleanup={}",
-                                    hint.game_id,
-                                    if safe_auto_delete { "eligible" } else { "disabled" }
-                                ));
-                            }
-                            Err(error) => self.diagnostic(format!(
-                                "LCU ROFL 다운로드 요청 실패(다음 poll에서 재시도): game_id={} error={error}",
-                                hint.game_id
-                            )),
-                        }
-                        }
-                    }
-
-                    let should_attempt_rofl = self
-                        .last_rofl_attempt
-                        .is_none_or(|last| last.elapsed() >= ROFL_RECOVERY_RETRY_INTERVAL);
-                    if should_attempt_rofl {
-                        self.last_rofl_attempt = Some(Instant::now());
-                        self.rofl_attempt_count = self.rofl_attempt_count.saturating_add(1);
-                        let attempt = self.rofl_attempt_count;
-                        let game_id = hint.game_id.clone();
-
-                        if self.rofl_file_ready_game_id.as_deref() != Some(game_id.as_str()) {
-                            let worker_hint = hint.clone();
-                            let discovered = timeout(
-                                ROFL_PARSE_TIMEOUT,
-                                tokio::task::spawn_blocking(move || {
-                                    collect_replay_file(&worker_hint)
-                                }),
-                            )
-                            .await;
-                            match discovered {
-                                Ok(Ok(Ok(Some(file)))) => {
-                                    let file_name = file
-                                        .path
-                                        .file_name()
-                                        .and_then(|value| value.to_str())
-                                        .unwrap_or("replay.rofl")
-                                        .to_owned();
-                                    let file_path = file.path.to_string_lossy().into_owned();
-                                    if let Err(error) =
-                                        crate::recording::link_rofl(&game_id, &file_path)
-                                    {
-                                        crate::diagnostics::write_bootstrap_error(&format!(
-                                            "recording_rofl_link_failed game_id={game_id} error={error}"
-                                        ));
-                                    }
-                                    let delete_after_upload =
-                                        self.rofl_auto_download_owned_game_id.as_deref()
-                                            == Some(game_id.as_str())
-                                            && file.modified_at_ms.is_some();
-                                    events.push((
-                                        "match_rofl_file_ready",
-                                        json!({
-                                            "gameId": game_id,
-                                            "path": file_path,
-                                            "fileName": file_name,
-                                            "fileSize": file.size,
-                                            "fileModifiedAtMs": file.modified_at_ms,
-                                            "deleteAfterUpload": delete_after_upload,
-                                        }),
-                                    ));
-                                    self.rofl_file_ready_game_id = Some(game_id.clone());
-                                    self.diagnostic(format!(
-                                    "ROFL 원본 준비 완료, 웹 업로드 시작: game_id={game_id} file_bytes={} attempts={attempt}",
-                                    file.size
-                                ));
-                                }
-                                Ok(Ok(Ok(None))) => {
-                                    if attempt == 1 || attempt % 4 == 0 {
-                                        self.diagnostic(format!(
-                                        "ROFL 다운로드 파일 대기 중: game_id={game_id} attempt={attempt}"
-                                    ));
-                                    }
-                                }
-                                Ok(Ok(Err(error))) => {
-                                    self.diagnostic(format!(
-                                    "ROFL 파일 아직 준비되지 않음: game_id={game_id} attempt={attempt} error={error}"
-                                ));
-                                }
-                                Ok(Err(error)) => {
-                                    self.diagnostic(format!(
-                                    "ROFL 파일 탐색 worker 실패: game_id={game_id} attempt={attempt} error={error}"
-                                ));
-                                }
-                                Err(_) => {
-                                    self.diagnostic(format!(
-                                    "ROFL 파일 탐색 시간 초과: game_id={game_id} attempt={attempt}"
-                                ));
-                                }
-                            }
-                        } else {
-                            // The original file has already been handed to the upload task.
-                            // Agent-side semantic extraction is intentionally secondary so it
-                            // cannot delay the browser's richer ROFL analysis pipeline.
-                            let worker_hint = hint.clone();
-                            let parsed = timeout(
-                                ROFL_PARSE_TIMEOUT,
-                                tokio::task::spawn_blocking(move || {
-                                    collect_replay_bundle(&worker_hint)
-                                }),
-                            )
-                            .await;
-                            match parsed {
-                            Ok(Ok(Ok(Some(bundle)))) if !bundle.events.is_empty() => {
-                                let event_count = bundle.events.len();
-                                for payload in bundle.events {
-                                    events.push(("match_rofl", payload));
-                                }
-                                self.rofl_sent_game_id = Some(game_id.clone());
-                                self.diagnostic(format!(
-                                    "ROFL Agent 부가 분석 완료: game_id={game_id} events={event_count} attempts={attempt}"
-                                ));
-                            }
-                            Ok(Ok(Ok(Some(_)))) => self.diagnostic(format!(
-                                "ROFL Agent 부가 분석 결과가 비어 있음: game_id={game_id} attempt={attempt}"
-                            )),
-                            Ok(Ok(Ok(None))) => self.diagnostic(format!(
-                                "ROFL Agent 부가 분석 중 파일 재탐색 실패: game_id={game_id} attempt={attempt}"
-                            )),
-                            Ok(Ok(Err(error))) => self.diagnostic(format!(
-                                "ROFL Agent 부가 분석 실패: game_id={game_id} attempt={attempt} error={error}"
-                            )),
-                            Ok(Err(error)) => self.diagnostic(format!(
-                                "ROFL Agent 부가 분석 worker 실패: game_id={game_id} attempt={attempt} error={error}"
-                            )),
-                            Err(_) => self.diagnostic(format!(
-                                "ROFL Agent 부가 분석 시간 초과: game_id={game_id} attempt={attempt}"
-                            )),
-                        }
-                        }
-                    }
-                }
-
-                if self
-                    .rofl_recovery_started_at
-                    .is_some_and(|started| started.elapsed() > ROFL_POSTGAME_RECOVERY_GRACE)
-                    && self.rofl_sent_game_id.as_deref() != Some(hint.game_id.as_str())
-                {
-                    self.diagnostic(format!(
-                        "ROFL 수집 시간 초과: game_id={} attempts={} grace_sec={}",
-                        hint.game_id,
-                        self.rofl_attempt_count,
-                        ROFL_POSTGAME_RECOVERY_GRACE.as_secs()
-                    ));
-                    self.rofl_match_hint = None;
-                    self.rofl_preflight_requested_game_id = None;
-                    self.rofl_upload_authorized_game_id = None;
-                    self.rofl_file_ready_game_id = None;
-                    self.rofl_download_requested_game_id = None;
-                    self.rofl_auto_download_owned_game_id = None;
-                    self.rofl_recovery_started_at = None;
-                    self.last_rofl_attempt = None;
-                    self.rofl_attempt_count = 0;
-                }
-            }
-        }
+        self.poll_pending_rofl(&client, &mut events).await;
 
         let plan = phase_poll_plan(&phase);
         clear_inactive_phase_snapshots(self, &phase, plan, &mut events);
@@ -1366,6 +1402,11 @@ impl LcuEventPoller {
         if plan.champ_select {
             match client.request(Method::GET, CHAMP_SELECT, None).await {
                 Ok(value) => {
+                    let observer = value.get("isSpectating").and_then(Value::as_bool) != Some(false);
+                    if observer && !live_spectator_watch_confirmed(watch_phase.as_deref()) {
+                        self.report_watch_unknown("champ_select", watch_phase.as_deref(), &mut events);
+                        return events;
+                    }
                     if let Some(game_id) = champ_select_game_id(&value) {
                         if self.authoritative_game_id.as_deref() != Some(game_id.as_str()) {
                             self.diagnostic(format!(
@@ -1382,6 +1423,10 @@ impl LcuEventPoller {
                             && value.get("actions").is_some_and(Value::is_array),
                     );
                     let mut payload = champ_select_payload(&value);
+                    if live_spectator_watch_confirmed(watch_phase.as_deref()) {
+                        payload["replay_mode"] = Value::Bool(false);
+                        payload["replay_watch_phase"] = json!("None");
+                    }
                     if payload.get("is_spectating").and_then(Value::as_bool) == Some(true) {
                         let champ_select_picks = spectator_champ_select_picks(&value);
                         let gameflow_picks = if let Some(gameflow_session) =
@@ -1535,6 +1580,10 @@ fn clear_inactive_phase_snapshots(
             events,
         );
     }
+}
+
+fn live_spectator_watch_confirmed(phase: Option<&str>) -> bool {
+    phase.is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
 }
 
 fn replay_watch_phase_is_active(phase: &str) -> bool {
@@ -4172,6 +4221,10 @@ mod tests {
         assert!(!replay_watch_phase_is_active("None"));
         assert!(!replay_watch_phase_is_active(" none "));
         assert!(replay_watch_phase_is_active("WatchInProgress"));
+        assert!(live_spectator_watch_confirmed(Some("None")));
+        assert!(!live_spectator_watch_confirmed(Some("WatchInProgress")));
+        assert!(!live_spectator_watch_confirmed(None));
+        assert!(!live_spectator_watch_confirmed(Some("")));
     }
 
     #[test]

@@ -4107,7 +4107,7 @@ fn serialize_agent_event(
 }
 
 fn is_durable_event(message_type: &str, event: &SerializedAgentEvent) -> bool {
-    matches!(message_type, "match_eog" | "guild_match_eog" | "match_rofl")
+    matches!(message_type, "match_eog" | "guild_match_eog" | "match_rofl" | "spectator_watch_unknown")
         || (message_type == "live_game_update"
             && event.live_stream_id.is_some()
             && event.live_seq.is_some())

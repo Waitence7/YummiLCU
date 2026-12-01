@@ -882,6 +882,19 @@ class PendingAgentHelloTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(manager.get_live_game(42))
         self.assertEqual(websocket.payloads, [])
 
+    async def test_observer_requires_explicit_non_replay_watch_phase(self) -> None:
+        manager = ConnectionManager()
+        websocket = _WebSocketStub()
+        await manager.register_bot_ws(websocket)
+        manager.subscribe_live_game(42)
+        payload = {"client_mode": "spectator", "participants": [{} for _ in range(10)]}
+        self.assertFalse(await manager.forward_live_game_update(42, payload))
+        self.assertIsNone(manager.get_live_game(42))
+        self.assertTrue(await manager.forward_live_game_update(
+            42, {**payload, "replay_watch_phase": "None", "replay_mode": False}
+        ))
+        self.assertIsNotNone(manager.get_live_game(42))
+
     async def test_live_game_update_is_cached_without_bot_subscription(self) -> None:
         manager = ConnectionManager()
         payload = {
