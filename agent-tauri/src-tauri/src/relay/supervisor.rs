@@ -2061,6 +2061,11 @@ async fn connect_once(
         DURABLE_REPLAY_INTERVAL,
     );
     durable_replay_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut replay_recovery_tick = interval_at(
+        Instant::now() + Duration::from_secs(60), Duration::from_secs(300),
+    );
+    replay_recovery_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut replay_recovery_task: Option<AbortTaskOnDrop> = None;
     let mut diagnostic_heartbeat_tick = interval_at(
         Instant::now() + DIAGNOSTIC_HEARTBEAT_INTERVAL,
         DIAGNOSTIC_HEARTBEAT_INTERVAL,
@@ -2581,6 +2586,19 @@ async fn connect_once(
                 let replayed = replay_durable_events(&writer, durable_replay).await?;
                 if replayed > 0 {
                     state.log(app, format!("ACK 대기 durable 이벤트 {replayed}건 재전송: {}", durable_replay.pending_summary())).await;
+                }
+            }
+            _ = replay_recovery_tick.tick(), if session_bound && !session_new_device => {
+                if replay_recovery_task.as_ref().is_none_or(|task| task.0.is_finished()) {
+                    let recovery_state = Arc::clone(state);
+                    let recovery_config = config.clone();
+                    let recovery_session = session.session_id.clone();
+                    let recovery_token = session.ws_token.clone();
+                    replay_recovery_task = Some(AbortTaskOnDrop(tokio::spawn(async move {
+                        if let Err(error) = recover_missing_replays(&recovery_config, &recovery_session, &recovery_token, &recovery_state).await {
+                            recovery_state.record_flight("rofl_recovery", format!("retry_later: {error}")).await;
+                        }
+                    })));
                 }
             }
             _ = diagnostic_log_tick.tick(), if session_bound && diagnostic_log_chunks_enabled => {
@@ -3751,6 +3769,83 @@ async fn delete_uploaded_auto_replay(
     Ok(true)
 }
 
+fn recovery_replay_filename_matches(name: &str, game_id: &str) -> bool {
+    let path = std::path::Path::new(name);
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("rofl"))
+        && path.file_stem().and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.rsplit(['-', '_']).next() == Some(game_id))
+}
+
+// Background recovery only pulls game IDs authorized for this Agent's
+// own verified live history. Do not launch the client or interrupt a game.
+async fn recover_missing_replays(
+    config: &crate::config::Config,
+    session_id: &str,
+    ws_token: &str,
+    state: &Arc<AppState>,
+) -> AgentResult<()> {
+    use crate::lcu::{collect_replay_file, RoflMatchHint};
+    let Some(lockfile) = lockfile_path_nonblocking(config).await.map_err(AgentError::Lcu)? else { return Ok(()); };
+    let lcu = LcuClient::from_lockfile(&lockfile)
+        .or_else(|_| LcuClient::from_lockfile_legacy(&lockfile))?;
+    let idle = |phase: &str| matches!(phase, "Lobby" | "None");
+    if !idle(&lcu.gameflow_phase().await?) { return Ok(()); }
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| AgentError::Relay("ROFL recovery HTTP client failed".into()))?;
+    let response = http.get(config.replay_recovery_targets_url(session_id)?)
+        .header("x-yummi-ws-token", ws_token).send().await
+        .map_err(|_| AgentError::Relay("ROFL recovery lookup failed".into()))?;
+    // Older Relay deployments don't yet expose this optional endpoint.
+    if response.status().as_u16() == 404 { return Ok(()); }
+    let body: Value = response.error_for_status()
+        .map_err(|_| AgentError::Relay("ROFL recovery lookup rejected".into()))?
+        .json().await.map_err(|_| AgentError::Relay("ROFL recovery response invalid".into()))?;
+    let Some(ids) = body.get("gameIds").and_then(Value::as_array) else { return Ok(()); };
+    for game_id in ids.iter().take(5).filter_map(Value::as_str) {
+        if !(6..=16).contains(&game_id.len()) || !game_id.bytes().all(|c| c.is_ascii_digit()) { continue; }
+        if !idle(&lcu.gameflow_phase().await?) { break; }
+        if !check_replay_upload_needed(config, session_id, ws_token, game_id).await? { continue; }
+        let mut hint = RoflMatchHint::from_eog(game_id.to_owned(), &Value::Null);
+        if let Ok(Some(dir)) = lcu.replay_directory().await { hint.set_replay_dir(&dir); }
+        let mut requested = false;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
+            if !idle(&lcu.gameflow_phase().await?) { return Ok(()); }
+            let worker_hint = hint.clone();
+            let collected = timeout(Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || collect_replay_file(&worker_hint))).await;
+            if let Ok(Ok(Ok(Some(file)))) = collected {
+                let name = file.path.file_name().and_then(|v| v.to_str())
+                    .unwrap_or("replay.rofl").to_owned();
+                // Only use an exact game-id filename, never roster-only matching.
+                if !recovery_replay_filename_matches(&name, game_id) { break; }
+                let upload = ReplayUploadRequest {
+                    game_id: game_id.to_owned(), path: file.path, file_name: name,
+                    file_size: file.size, file_modified_at_ms: file.modified_at_ms,
+                    delete_after_upload: false, baseline_league_process_ids: Vec::new(),
+                };
+                match upload_replay_file(config, session_id, ws_token, &upload).await {
+                    Ok(outcome) => state.record_flight("rofl_recovery", format!("game_id={game_id} outcome={outcome:?}")).await,
+                    Err(error) => state.record_flight("rofl_recovery", format!("game_id={game_id} upload_failed={error}")).await,
+                }
+                break;
+            }
+            if !requested {
+                requested = true;
+                if let Err(error) = lcu.download_history_replay(game_id).await {
+                    state.record_flight("rofl_recovery", format!("game_id={game_id} download_failed={error}")).await;
+                    break;
+                }
+            }
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+    Ok(())
+}
+
 async fn check_replay_upload_needed(
     config: &crate::config::Config,
     session_id: &str,
@@ -4399,6 +4494,14 @@ async fn wait_for_retry(stop_rx: &mut watch::Receiver<bool>, delay: Duration) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovered_replay_requires_exact_game_id() {
+        assert!(super::recovery_replay_filename_matches("KR-8480448429.rofl", "8480448429"));
+        assert!(super::recovery_replay_filename_matches("8480448429.ROFL", "8480448429"));
+        assert!(!super::recovery_replay_filename_matches("KR-18480448429.rofl", "8480448429"));
+        assert!(!super::recovery_replay_filename_matches("KR-8480448429.rofl.tmp", "8480448429"));
+    }
+
     use super::*;
 
     #[test]

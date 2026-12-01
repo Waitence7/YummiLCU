@@ -1750,6 +1750,28 @@ async def agent_live_preview(
     return JSONResponse({"ok": True, "sequence": sequence})
 
 
+@app.get("/agent/replay-recovery-targets")
+@app.get("/lcu/replay-recovery-targets")
+async def agent_replay_recovery_targets(
+    request: Request,
+    session_id: str = Query(..., min_length=8, max_length=64),
+) -> JSONResponse:
+    discord_id = await _authenticate_agent_http(request, session_id)
+    token = config.tournament_bot_internal_token()
+    if not token:
+        raise HTTPException(503, "recovery unavailable")
+    url = f"{config.tournament_api_base_url()}/api/bot/guild-match/replay-recovery-targets"
+    headers = {"x-internal-bot-token": token, "x-actor-discord-user-id": str(discord_id)}
+    async with request.app.state.http.get(url, headers=headers) as response:
+        if response.status != 200:
+            raise HTTPException(502, "recovery target lookup failed")
+        body = await response.json(content_type=None)
+    rows = body.get("gameIds", []) if isinstance(body, dict) else []
+    return JSONResponse({"gameIds": [
+        value for value in rows[:5] if isinstance(value, str) and re.fullmatch(r"[0-9]{6,16}", value)
+    ] if isinstance(rows, list) else []})
+
+
 @app.get("/agent/replay-upload-target")
 @app.get("/lcu/replay-upload-target")
 async def agent_replay_upload_target(

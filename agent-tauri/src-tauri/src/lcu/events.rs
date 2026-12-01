@@ -809,6 +809,20 @@ impl LcuEventPoller {
                 previous_phase.as_deref().unwrap_or("초기")
             ));
         }
+        // Some custom games return InProgress -> Reconnect -> Lobby without
+        // ever exposing an EOG phase. Capture the previous ID before clearing
+        // the active identity; a reconnect alone is not proof of completion.
+        if !self.eog_sent
+            && self.eog_recovery_started_at.is_none()
+            && skipped_eog_transition(previous_phase.as_deref(), &phase)
+        {
+            if let Some(game_id) = self.authoritative_game_id.clone().or_else(|| self.live_game_id.clone()) {
+                self.eog_expected_game_id = Some(game_id);
+                self.eog_recovery_started_at = Some(Instant::now());
+                self.eog_attempt_count = 0;
+                self.diagnostic("EOG 복구 시작: 종료 단계 생략 감지");
+            }
+        }
         if previous_phase.as_deref() != Some(phase.as_str())
             && matches!(
                 phase.as_str(),
@@ -831,7 +845,9 @@ impl LcuEventPoller {
                 && previous_phase.as_deref() != Some(phase.as_str());
         let mut active_gameflow_session = None;
         if matches!(phase.as_str(), "ChampSelect" | "GameStart" | "InProgress")
-            && (entering_game_identity_phase || self.authoritative_game_id.is_none())
+            && (entering_game_identity_phase || self.authoritative_game_id.is_none()
+                || (self.custom_game_id.is_none()
+                    && previous_phase.as_deref() != Some("InProgress")))
         {
             match client.request(Method::GET, GAMEFLOW_SESSION, None).await {
                 Ok(session) => {
@@ -884,17 +900,25 @@ impl LcuEventPoller {
             // A genuinely new game supersedes any previous pending EOG. Do not
             // mix old-game history with the current game's result.
             self.clear_eog_recovery();
-            self.rofl_match_hint = None;
-            self.rofl_preflight_requested_game_id = None;
-            self.rofl_preflight_resolved_game_id = None;
-            self.rofl_upload_authorized_game_id = None;
-            self.rofl_sent_game_id = None;
-            self.rofl_file_ready_game_id = None;
-            self.rofl_recovery_started_at = None;
-            self.last_rofl_attempt = None;
-            self.rofl_attempt_count = 0;
-            self.rofl_download_requested_game_id = None;
-            self.rofl_auto_download_owned_game_id = None;
+            // Replay collection has its own game-bound lifetime. Starting
+            // another game must not cancel a pending previous-game upload.
+            let pending_rofl = self.rofl_match_hint.as_ref().is_some_and(|hint|
+                self.rofl_sent_game_id.as_deref() != Some(hint.game_id.as_str())
+                    && self.rofl_recovery_started_at.is_some_and(|started|
+                        started.elapsed() <= ROFL_POSTGAME_RECOVERY_GRACE));
+            if !pending_rofl {
+                self.rofl_match_hint = None;
+                self.rofl_preflight_requested_game_id = None;
+                self.rofl_preflight_resolved_game_id = None;
+                self.rofl_upload_authorized_game_id = None;
+                self.rofl_sent_game_id = None;
+                self.rofl_file_ready_game_id = None;
+                self.rofl_recovery_started_at = None;
+                self.last_rofl_attempt = None;
+                self.rofl_attempt_count = 0;
+                self.rofl_download_requested_game_id = None;
+                self.rofl_auto_download_owned_game_id = None;
+            }
         }
         if is_eog_phase(&phase) && self.eog_recovery_started_at.is_none() {
             self.eog_recovery_started_at = Some(Instant::now());
@@ -1056,7 +1080,7 @@ impl LcuEventPoller {
             // Keep the expired recovery marker until a new game starts.
             // Clearing it here would start another 90-second cycle in EOG.
         } else if !self.eog_sent
-            && matches!(phase.as_str(), "ChampSelect" | "Matchmaking" | "GameStart")
+            && matches!(phase.as_str(), "Matchmaking" | "GameStart")
             && self.eog_recovery_started_at.is_some()
         {
             self.diagnostic(format!(
@@ -1607,6 +1631,11 @@ fn gameflow_session_game_id(value: &Value) -> Option<String> {
         .or_else(|| json_scalar_id(value.get("gameId")))
 }
 
+fn skipped_eog_transition(previous: Option<&str>, phase: &str) -> bool {
+    matches!(previous, Some("InProgress") | Some("Reconnect"))
+        && matches!(phase, "Lobby" | "None")
+}
+
 fn is_eog_phase(phase: &str) -> bool {
     matches!(phase, "PreEndOfGame" | "EndOfGame" | "WaitingForStats")
 }
@@ -1652,7 +1681,7 @@ fn eog_persistence_phase<'a>(
     // Preserve the observed phase separately for diagnostics.
     if has_valid_result_evidence
         && expected_game_id.is_some()
-        && matches!(observed_phase, "Lobby" | "None")
+        && matches!(observed_phase, "Lobby" | "None" | "ChampSelect")
     {
         "EndOfGame"
     } else {
@@ -1706,7 +1735,7 @@ fn should_attempt_eog_recovery(
         return false;
     }
     let in_eog_phase = is_eog_phase(phase);
-    let postgame_grace = matches!(phase, "Lobby" | "None")
+    let postgame_grace = matches!(phase, "Lobby" | "None" | "ChampSelect")
         && recovery_started_at
             .is_some_and(|started| started.elapsed() <= EOG_POSTGAME_RECOVERY_GRACE)
         && expected_game_id.is_some();
@@ -3353,6 +3382,18 @@ mod tests {
     }
 
     #[test]
+    fn skipped_eog_can_recover_previous_game_after_reconnect() {
+        assert!(!skipped_eog_transition(Some("InProgress"), "Reconnect"));
+        assert!(skipped_eog_transition(Some("Reconnect"), "Lobby"));
+        assert!(skipped_eog_transition(Some("InProgress"), "None"));
+        assert!(!skipped_eog_transition(Some("ChampSelect"), "Lobby"));
+        let now = Instant::now();
+        assert!(should_attempt_eog_recovery("Lobby", Some("Reconnect"), false, None, Some(now), Some("8480448429")));
+        assert!(should_attempt_eog_recovery("ChampSelect", Some("Lobby"), false, None, Some(now), Some("8480448429")));
+        assert!(!should_attempt_eog_recovery("ChampSelect", Some("Lobby"), false, None, Some(now), None));
+    }
+
+    #[test]
     fn eog_recovery_immediately_retries_when_end_of_game_arrives() {
         assert!(should_attempt_eog_recovery(
             "EndOfGame",
@@ -3615,7 +3656,7 @@ mod tests {
         assert_eq!(eog_persistence_phase("Lobby", None, true), "Lobby");
         assert_eq!(
             eog_persistence_phase("ChampSelect", Some("8452448851"), true),
-            "ChampSelect"
+            "EndOfGame"
         );
     }
 
