@@ -2,7 +2,7 @@ name: Deploy LCU Tauri Agent (manual Actions button)
 
 on:
   push:
-    branches: [main, release/stable-0.7.38]
+    branches: [main, 'release/stable-0.7.*']
     paths:
       - "agent-tauri/**"
       - "!agent-tauri/gamebar-widget/**"
@@ -182,8 +182,8 @@ jobs:
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           $releaseChannel = 'dev'
           $releaseLabel = "$version-candidate.$env:GITHUB_RUN_NUMBER"
-          if ($env:GITHUB_REF -eq 'refs/heads/release/stable-0.7.38') {
-            if ($version -ne '0.7.38') { throw "Unexpected stable source version: $version" }
+          if ($env:GITHUB_REF -match '^refs/heads/release/stable-(0\.7\.[0-9]+)$') {
+            if ($version -ne $Matches[1]) { throw "Unexpected stable source version: $version" }
             $releaseChannel = 'stable'
             $releaseLabel = $version
           } elseif ($env:RELEASE_BETA_67 -eq 'true') {
@@ -520,7 +520,9 @@ jobs:
         run: |
           set -euo pipefail
           case "$CHANNEL" in
-            stable) release_label="$VERSION" ;;
+            stable)
+              [[ "$VERSION" =~ ^0\.7\.[0-9]+$ ]] || { echo "Stable releases must use 0.7.x" >&2; exit 1; }
+              release_label="$VERSION" ;;
             beta)
               [[ "$BETA_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "beta_number must be a positive integer" >&2; exit 1; }
               release_label="$VERSION-beta.$BETA_NUMBER"
