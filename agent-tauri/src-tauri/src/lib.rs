@@ -15,6 +15,7 @@ mod platform;
 mod recording;
 mod recording_http;
 mod relay;
+mod release_identity;
 mod session;
 mod state;
 mod tray;
