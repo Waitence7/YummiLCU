@@ -500,6 +500,7 @@ struct SerializedAgentEvent {
 #[derive(Clone)]
 struct DurableReplayBuffer {
     pending: VecDeque<SerializedAgentEvent>,
+    retry_schedule: HashMap<String, (u32, Instant)>,
     live_pending_path: PathBuf,
     load_issue: Option<String>,
     needs_live_resync: bool,
@@ -636,6 +637,7 @@ impl DurableReplayBuffer {
 
         Self {
             pending,
+            retry_schedule: HashMap::new(),
             live_pending_path: path,
             load_issue,
             needs_live_resync,
@@ -715,11 +717,16 @@ impl DurableReplayBuffer {
         }
         let live_changed = event.live_stream_id.is_some() && event.live_seq.is_some();
         let dropped = if self.pending.len() >= MAX_DURABLE_REPLAY_EVENTS {
-            self.pending.pop_front();
+            if let Some(removed) = self.pending.pop_front() {
+                self.retry_schedule.remove(&removed.event_id);
+            }
             true
         } else {
             false
         };
+        if !live_changed {
+            self.retry_schedule.insert(event.event_id.clone(), (0, Instant::now() + DURABLE_REPLAY_INTERVAL));
+        }
         self.pending.push_back(event);
         if live_changed || dropped {
             self.persist_live_pending().await?;
@@ -733,6 +740,7 @@ impl DurableReplayBuffer {
         });
         let before = self.pending.len();
         self.pending.retain(|event| event.event_id != event_id);
+        self.retry_schedule.remove(event_id);
         let changed = self.pending.len() != before;
         if changed && live_changed {
             self.persist_live_pending().await?;
@@ -743,6 +751,20 @@ impl DurableReplayBuffer {
     fn snapshot(&self) -> Vec<SerializedAgentEvent> {
         self.pending.iter().cloned().collect()
     }
+
+    fn due_replays(&self, now: Instant) -> Vec<SerializedAgentEvent> {
+        self.pending.iter().filter(|event| event.live_stream_id.is_some()
+            || self.retry_schedule.get(&event.event_id).is_none_or(|(_, due)| now >= *due))
+            .cloned().collect()
+    }
+
+    fn mark_replayed(&mut self, event: &SerializedAgentEvent, now: Instant) {
+        if event.live_stream_id.is_some() { return; }
+        let attempts = self.retry_schedule.get(&event.event_id).map_or(1, |(n, _)| n.saturating_add(1)).min(6);
+        let seconds = (30_u64 * (1_u64 << attempts)).min(900);
+        self.retry_schedule.insert(event.event_id.clone(), (attempts, now + Duration::from_secs(seconds)));
+    }
+
 
     fn pending_summary(&self) -> String {
         let mut items = self
@@ -1260,7 +1282,7 @@ impl RelaySupervisor {
                     )
                 }
                 RelayConnectionState::Connecting | RelayConnectionState::Authenticating
-                    if state_age >= RELAY_HARD_REVIVE_CONNECTING_AFTER =>
+                    if connection_phase_stuck(control.connection_state, state_age, network_age) =>
                 {
                     format!(
                         "connection_phase_stuck state={} state_age_ms={} network_age_ms={}",
@@ -1512,6 +1534,7 @@ async fn run_supervisor(
             break;
         }
         touch_relay_progress();
+        RELAY_NETWORK_PROGRESS_MS.store(0, Ordering::Release);
         state
             .relay
             .set_connection_state(&app, &state, generation, RelayConnectionState::Connecting)
@@ -4092,13 +4115,13 @@ fn is_durable_event(message_type: &str, event: &SerializedAgentEvent) -> bool {
 
 async fn replay_durable_events<S>(
     websocket: &SharedRelayWriter<S>,
-    replay: &DurableReplayBuffer,
+    replay: &mut DurableReplayBuffer,
 ) -> AgentResult<usize>
 where
     S: futures_util::Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let events = replay.snapshot();
+    let events = replay.due_replays(Instant::now());
     for event in &events {
         send_shared_relay_message(
             websocket,
@@ -4106,6 +4129,7 @@ where
             "Relay EOG 이벤트 재전송 실패",
         )
         .await?;
+        replay.mark_replayed(event, Instant::now());
     }
     Ok(events.len())
 }
@@ -4237,6 +4261,19 @@ fn event_summary(message_type: &str, data: &Value) -> String {
                 .unwrap_or("unknown")
         ),
         other => other.to_owned(),
+    }
+}
+
+fn connection_phase_stuck(state: RelayConnectionState, state_age: Duration, network_age: Option<Duration>) -> bool {
+    if state_age < RELAY_HARD_REVIVE_CONNECTING_AFTER {
+        return false;
+    }
+    // A verified transport can remain in Authenticating while a human decides
+    // whether to link Discord. Valid pong traffic proves it is not stuck.
+    match state {
+        RelayConnectionState::Connecting => true,
+        RelayConnectionState::Authenticating => network_age.is_none_or(|age| age >= RELAY_HARD_REVIVE_CONNECTING_AFTER),
+        _ => false,
     }
 }
 
@@ -4574,6 +4611,7 @@ mod tests {
     fn test_replay_buffer() -> DurableReplayBuffer {
         DurableReplayBuffer {
             pending: VecDeque::new(),
+            retry_schedule: HashMap::new(),
             live_pending_path: std::env::temp_dir().join(format!(
                 "yummi-live-pending-test-{}.json",
                 uuid::Uuid::new_v4()
@@ -4693,6 +4731,30 @@ mod tests {
         assert!(relay_progress_is_stale(
             RELAY_PROGRESS_STALE_AFTER + Duration::from_secs(30)
         ));
+    }
+
+    #[test]
+    fn healthy_login_wait_does_not_trigger_hard_revive() {
+        let long = Duration::from_secs(600);
+        assert!(!connection_phase_stuck(RelayConnectionState::Authenticating, long, Some(Duration::from_secs(5))));
+        assert!(connection_phase_stuck(RelayConnectionState::Authenticating, long, Some(Duration::from_secs(60))));
+        assert!(connection_phase_stuck(RelayConnectionState::Connecting, long, None));
+        assert!(!connection_phase_stuck(RelayConnectionState::Authenticating, Duration::from_secs(5), None));
+    }
+
+    #[tokio::test]
+    async fn non_live_replays_back_off_without_delaying_stream_repair() {
+        let mut replay = test_replay_buffer();
+        let event = SerializedAgentEvent { event_id: "retry".into(), text: "payload".into(), live_stream_id: None, live_seq: None };
+        replay.track(event.clone()).await.unwrap();
+        let now = Instant::now();
+        assert!(replay.due_replays(now).is_empty());
+        assert_eq!(replay.due_replays(now + Duration::from_secs(31)).len(), 1);
+        replay.mark_replayed(&event, now + Duration::from_secs(31));
+        assert!(replay.due_replays(now + Duration::from_secs(61)).is_empty());
+        assert_eq!(replay.due_replays(now + Duration::from_secs(92)).len(), 1);
+        replay.ack("retry").await.unwrap();
+        assert!(replay.retry_schedule.is_empty());
     }
 
     #[test]

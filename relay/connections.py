@@ -188,13 +188,14 @@ class ConnectionManager:
                 # Saved sessions must not steal a healthy connection back from
                 # another Agent. Older Agents reconnect after every close, so
                 # client-side close handling alone cannot prevent the loop.
+                rejected_connection_id = self._ws_connection_id.get(id(ws), "unknown")
                 self._drop_ws_locked(ws)
                 rejected = True
                 logger.info(
                     "다른 Agent 연결 유지: discord_id=%s session=%s rejected_connection_id=%s current_connection_id=%s",
                     discord_id,
                     session_id[:8],
-                    self._ws_connection_id.get(id(ws), "unknown"),
+                    rejected_connection_id,
                     self._ws_connection_id.get(id(prev), "unknown") if prev is not None else "-",
                 )
             if not rejected:
