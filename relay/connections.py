@@ -42,6 +42,13 @@ def _is_replay_live_game(data: dict[str, Any]) -> bool:
     return False
 
 
+def _is_unverified_live_spectator(data: dict[str, Any]) -> bool:
+    if data.get("client_mode") != "spectator" and data.get("is_spectating") is not True:
+        return False
+    phase = data.get("replay_watch_phase")
+    return not (isinstance(phase, str) and phase.strip().lower() == "none")
+
+
 def log_champ_select_receipt(discord_id: int, data: dict[str, Any]) -> None:
     now = time.monotonic()
     uid = int(discord_id)
@@ -972,6 +979,8 @@ class ConnectionManager:
             return False
 
     async def forward_champ_select_update(self, discord_id: int, data: dict[str, Any]) -> bool:
+        if _is_replay_live_game(data) or _is_unverified_live_spectator(data):
+            return False
         started = time.monotonic()
         async with self._lock:
             subscribed = int(discord_id) in (self._match_dm_subscribers | self._gameflow_subscribers)
@@ -1093,6 +1102,8 @@ class ConnectionManager:
             return False
 
     async def forward_gameflow_update(self, discord_id: int, data: dict[str, Any]) -> bool:
+        if _is_replay_live_game(data):
+            return False
         did = int(discord_id)
         async with self._lock:
             # Bot 구독보다 Agent phase 전환이 먼저 도착할 수 있으므로 항상 캐시합니다.
@@ -1158,7 +1169,7 @@ class ConnectionManager:
         game_id = (data.get("game") or {}).get("id") if isinstance(data.get("game"), dict) else None
         participant_count = len(data.get("participants", [])) if isinstance(data.get("participants"), list) else 0
         event_count = len(data.get("events", [])) if isinstance(data.get("events"), list) else 0
-        if _is_replay_live_game(data):
+        if _is_replay_live_game(data) or _is_unverified_live_spectator(data):
             async with self._lock:
                 self._live_game.pop(did, None)
                 self._live_game_canonical.pop(did, None)
