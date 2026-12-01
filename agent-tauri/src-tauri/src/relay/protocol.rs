@@ -1104,6 +1104,7 @@ mod tests {
         assert_eq!(value["lcu_ready"], true);
         assert_eq!(value["protocol_version"], 1);
         assert_eq!(value["capabilities"]["command_result_v2"], true);
+        assert_eq!(value["capabilities"]["resolve_riot_identity_v1"], true);
         assert_eq!(value["capabilities"]["event_ack"], true);
         assert_eq!(value["capabilities"]["durable_event_replay"], true);
         assert_eq!(value["capabilities"]["runes"], true);
@@ -1225,7 +1226,7 @@ mod tests {
             let action = Action::parse(action_name).unwrap();
             assert!(action.allowed_on_new_device(), "{action_name}");
         }
-        for action_name in ["queue_start", "champ_select_action", "dodge", "set_status"] {
+        for action_name in ["queue_start", "champ_select_action", "dodge", "set_status", "resolve_riot_identity"] {
             let action = Action::parse(action_name).unwrap();
             assert!(!action.allowed_on_new_device(), "{action_name}");
         }

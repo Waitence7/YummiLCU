@@ -57,9 +57,9 @@ pub struct Config {
     pub auth_poll_interval_ms: u64,
     pub lockfile_path: Option<String>,
     pub prevent_queue_after_dodge: bool,
-    // Retained for compatibility until ready-check event handling applies this preference.
+    // Opt-in local ready-check acceptance, independent of Relay connectivity.
     pub auto_accept_match: bool,
-    /// Opt-in League online presence and private match friend status.
+    /// Share current League login only with authorized active-match viewers.
     pub share_league_online_status: bool,
     pub update_manifest_url: Option<String>,
     pub check_updates_on_startup: bool,
@@ -351,6 +351,14 @@ impl Config {
         Ok(url.into())
     }
 
+    pub(crate) fn replay_recovery_targets_url(&self, session_id: &str) -> AgentResult<String> {
+        let mut url = validate_relay_base_url(&self.relay_public_base_url, cfg!(debug_assertions))?;
+        url.set_path("/lcu/replay-recovery-targets");
+        url.set_query(None);
+        url.query_pairs_mut().append_pair("session_id", session_id);
+        Ok(url.into())
+    }
+
     pub(crate) fn replay_upload_target_url(
         &self,
         session_id: &str,
@@ -577,6 +585,19 @@ mod tests {
         let json = serde_json::to_value(config).unwrap();
         assert!(json.get("ApplyDefaultStatusOnConnect").is_none());
         assert!(json.get("FollowLeagueClient").is_none());
+    }
+
+    #[test]
+    fn retired_follow_league_client_setting_is_ignored_and_not_serialized() {
+        for old_value in [true, false] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "FollowLeagueClient": old_value,
+                "AutoAcceptMatch": true
+            })).unwrap();
+            assert!(config.auto_accept_match);
+            let serialized = serde_json::to_value(config).unwrap();
+            assert!(serialized.get("FollowLeagueClient").is_none());
+        }
     }
 
     #[test]
