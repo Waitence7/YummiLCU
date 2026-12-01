@@ -76,6 +76,7 @@ impl Connection for Socket {
             )));
         }
 
-        Ok(self.socket().read(buf)?)
+        let count = buf.len().min(bytes_available as usize);
+        Ok(self.socket().read(&mut buf[..count])?)
     }
 }

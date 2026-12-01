@@ -6,7 +6,6 @@ mod history;
 mod lockfile;
 mod local_preferences;
 mod party;
-mod local_preferences;
 mod remote_replay;
 mod rewards;
 mod rofl;
