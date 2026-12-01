@@ -2828,6 +2828,25 @@ async def _forward_match_rofl(
         )
         return IngestFailure(None, f"transport failure: {type(exc).__name__}")
 
+def _release_identity_fields(data: dict[str, Any]) -> dict[str, str]:
+    source = data.get("release_identity_source")
+    if source not in ("installed", "embedded"):
+        return {}
+    result = {"release_identity_source": source}
+    for field in ("release_label", "release_channel", "build_id", "git_commit"):
+        value = data.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9.+_-]{1,128}", value):
+            return {}
+        result[field] = value
+    if result["release_channel"] not in ("stable", "beta", "dev"):
+        return {}
+    return result
+
+
+def _reported_identity_source(data: dict[str, Any]) -> str:
+    return _release_identity_fields(data).get("release_identity_source", "legacy")
+
+
 def _agent_hello_info(data: dict[str, Any]) -> dict[str, Any]:
     """Legacy hello와 capability handshake를 안전한 세션 metadata로 정규화한다."""
     version = data.get("version")
@@ -2895,6 +2914,7 @@ def _agent_hello_info(data: dict[str, Any]) -> dict[str, Any]:
         "puuid": puuid,
         "riot_id": riot_id,
         "bound_discord_id": bound_discord_id,
+        **_release_identity_fields(data),
     }
 
 
@@ -3400,6 +3420,7 @@ def _agent_error_report(data: dict[str, Any]) -> dict[str, Any] | None:
         "code": code,
         "summary": redact_log_text(" ".join(summary.split())),
         **metadata,
+        "release_identity_source": _reported_identity_source(data),
     }
 
 
@@ -3445,6 +3466,7 @@ def _agent_diagnostic_report(data: dict[str, Any]) -> dict[str, Any] | None:
         "code": code,
         "detail": redact_log_text(" ".join(detail.split())),
         **metadata,
+        "release_identity_source": _reported_identity_source(data),
     }
 
 
@@ -3517,6 +3539,7 @@ def _agent_log_chunk(data: dict[str, Any]) -> dict[str, Any] | None:
         "chunk_count": chunk_count,
         "content": redact_log_text(content),
         **metadata,
+        "release_identity_source": _reported_identity_source(data),
     }
 
 
@@ -3617,6 +3640,7 @@ def _agent_update_report(data: dict[str, Any]) -> dict[str, Any] | None:
         "detail": redact_log_text(" ".join(detail.split())),
         "target_version": target_version,
         **metadata,
+        "release_identity_source": _reported_identity_source(data),
     }
 
 
@@ -3864,6 +3888,7 @@ async def _handle_agent_message(
             agent_version=report["app_version"],
             release_label=report["release_label"],
             release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"],
             build_id=report["build_id"],
             git_commit=report["git_commit"],
         )
@@ -3871,7 +3896,8 @@ async def _handle_agent_message(
             r, discord_id, "diagnostic", occurred_at_ms=report["occurred_at_ms"],
             category=report["category"], code=report["code"],
             app_version=report["app_version"], release_label=report["release_label"],
-            release_channel=report["release_channel"], build_id=report["build_id"],
+            release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"], build_id=report["build_id"],
             git_commit=report["git_commit"], detail=report["detail"],
         )
         if report["category"] in {"relay", "relay_network"}:
@@ -3919,6 +3945,7 @@ async def _handle_agent_message(
             agent_version=chunk["app_version"],
             release_label=chunk["release_label"],
             release_channel=chunk["release_channel"],
+            release_identity_source=chunk["release_identity_source"],
             build_id=chunk["build_id"],
             git_commit=chunk["git_commit"],
         )
@@ -3954,6 +3981,7 @@ async def _handle_agent_message(
                 "app_version": report["app_version"],
                 "release_label": report["release_label"],
                 "release_channel": report["release_channel"],
+                "release_identity_source": report["release_identity_source"],
                 "build_id": report["build_id"],
                 "git_commit": report["git_commit"],
             },
@@ -3965,6 +3993,7 @@ async def _handle_agent_message(
             last_update_stage=report["stage"],
             agent_version=report["app_version"],
             release_label=report["release_label"], release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"],
             build_id=report["build_id"], git_commit=report["git_commit"],
             target_version=report["target_version"] or "",
         )
@@ -3972,7 +4001,8 @@ async def _handle_agent_message(
             r, discord_id, "update", occurred_at_ms=report["occurred_at_ms"],
             stage=report["stage"], app_version=report["app_version"],
             target_version=report["target_version"] or "", release_label=report["release_label"],
-            release_channel=report["release_channel"], build_id=report["build_id"],
+            release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"], build_id=report["build_id"],
             git_commit=report["git_commit"], detail=report["detail"],
         )
         logger.info(
@@ -4002,6 +4032,7 @@ async def _handle_agent_message(
                 "app_version": report["app_version"],
                 "release_label": report["release_label"],
                 "release_channel": report["release_channel"],
+                "release_identity_source": report["release_identity_source"],
                 "build_id": report["build_id"],
                 "git_commit": report["git_commit"],
                 "component": report["component"],
@@ -4013,14 +4044,16 @@ async def _handle_agent_message(
             last_error_at_ms=report["occurred_at_ms"],
             last_error_component=report["component"], last_error_code=report["code"],
             agent_version=report["app_version"], release_label=report["release_label"],
-            release_channel=report["release_channel"], build_id=report["build_id"],
+            release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"], build_id=report["build_id"],
             git_commit=report["git_commit"],
         )
         await append_agent_history(
             r, discord_id, "unexpected_error", occurred_at_ms=report["occurred_at_ms"],
             component=report["component"], code=report["code"], summary=report["summary"],
             app_version=report["app_version"], release_label=report["release_label"],
-            release_channel=report["release_channel"], build_id=report["build_id"],
+            release_channel=report["release_channel"],
+            release_identity_source=report["release_identity_source"], build_id=report["build_id"],
             git_commit=report["git_commit"],
         )
         logger.error(
@@ -4477,6 +4510,7 @@ async def _handle_agent_message(
             last_seen_at_ms=hello_at_ms,
             last_hello_at_ms=hello_at_ms,
             agent_version=info["version"],
+            **_release_identity_fields(info),
             os=info["os"],
             lcu_ready=info["lcu_ready"],
             protocol_version=info["protocol_version"],
@@ -4494,6 +4528,7 @@ async def _handle_agent_message(
             "agent_hello",
             occurred_at_ms=hello_at_ms,
             version=info["version"],
+            **_release_identity_fields(info),
             os=info["os"],
             lcu_ready=info["lcu_ready"],
             protocol_version=info["protocol_version"],

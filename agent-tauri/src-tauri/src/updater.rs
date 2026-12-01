@@ -628,42 +628,8 @@ async fn download_limited(client: &Client, url: Url, max_bytes: usize) -> AgentR
 }
 
 fn installed_release_identity() -> (String, String, String) {
-    let fallback_label = option_env!("YUMMI_AGENT_RELEASE_LABEL")
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-        .to_owned();
-    let fallback_build = option_env!("YUMMI_AGENT_BUILD_ID")
-        .unwrap_or("local")
-        .to_owned();
-    let fallback_commit = option_env!("YUMMI_AGENT_GIT_COMMIT")
-        .unwrap_or("unknown")
-        .to_owned();
-
-    let Some(path) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(".yummi-release.json")))
-    else {
-        return (fallback_label, fallback_build, fallback_commit);
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return (fallback_label, fallback_build, fallback_commit);
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return (fallback_label, fallback_build, fallback_commit);
-    };
-    let text = |key: &str, fallback: String| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .unwrap_or(fallback)
-    };
-    (
-        text("releaseLabel", fallback_label),
-        text("buildId", fallback_build),
-        text("commit", fallback_commit),
-    )
+    let identity = crate::release_identity::current();
+    (identity.release_label, identity.build_id, identity.git_commit)
 }
 
 fn current_build_matches_target(target: &UpdateTarget) -> bool {

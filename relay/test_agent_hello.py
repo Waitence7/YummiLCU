@@ -92,6 +92,31 @@ class AgentHelloTests(unittest.TestCase):
         self.assertEqual(info["capabilities"], {})
         self.assertTrue(info["lcu_ready"])
 
+    def test_promoted_release_identity_is_kept_in_hello_and_reports(self) -> None:
+        metadata = {"app_version": "0.8.0", "release_label": "0.8.0-beta.68",
+                    "release_channel": "beta", "build_id": "20261201.359",
+                    "git_commit": "13cd462", "release_identity_source": "installed"}
+        hello = {"version": "0.8.0", "os": "windows", "lcu_ready": True, **metadata}
+        info = _agent_hello_info(hello)
+        self.assertEqual(info["release_channel"], "beta")
+        self.assertEqual(info["release_identity_source"], "installed")
+        self.assertNotIn("release_channel", _agent_hello_info({**hello, "release_channel": "invalid"}))
+        common = {"report_id": "123e4567-e89b-42d3-a456-426614174000", "occurred_at_ms": 1, **metadata}
+        for parser, fields in [
+            (_agent_error_report, {"component": "window", "code": "command_failed", "summary": "test"}),
+            (_agent_diagnostic_report, {"category": "relay", "code": "state_changed", "detail": "test"}),
+            (_agent_update_report, {"stage": "update_check", "detail": "test"}),
+            (_agent_log_chunk, {"batch_id": common["report_id"], "source": "flight_memory", "chunk_index": 0, "chunk_count": 1, "content": "test"}),
+        ]:
+            with self.subTest(parser=parser.__name__):
+                data = {**common, **fields}
+                parsed = parser(data)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["release_identity_source"], "installed")
+                self.assertEqual(parsed["release_channel"], "beta")
+                data.pop("release_identity_source")
+                self.assertEqual(parser(data)["release_identity_source"], "legacy")
+
     def test_agent_hello_normalizes_lcu_identity_without_logging_secrets(self) -> None:
         info = _agent_hello_info(
             {
