@@ -30,7 +30,10 @@ use uuid::Uuid;
 use crate::{
     error::{AgentError, AgentResult},
     http_diagnostics::{safe_url, status_detail, transport_detail},
-    lcu::{collect_replay_file, lockfile_path, lockfile_path_nonblocking, LcuClient, LcuEventPoller, RoflMatchHint},
+    lcu::{
+        collect_replay_file, lockfile_path, lockfile_path_nonblocking, LcuClient, LcuEventPoller,
+        RoflMatchHint,
+    },
     platform::{launch_league_client, league_game_process_ids, open_login_url},
     session,
     state::{
@@ -51,6 +54,8 @@ use super::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 static REPLAY_DISK_IO: crate::blocking_io::BlockingIo = crate::blocking_io::BlockingIo::new();
+#[cfg(test)]
+static REPLAY_TEST_IO_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const REPLAY_DISK_TIMEOUT: Duration = Duration::from_secs(2);
 static COMMAND_DISK_IO: crate::blocking_io::BlockingIo = crate::blocking_io::BlockingIo::new();
 const COMMAND_DISK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -501,11 +506,46 @@ struct SerializedAgentEvent {
 struct DurableReplayBuffer {
     pending: VecDeque<SerializedAgentEvent>,
     retry_schedule: HashMap<String, (u32, Instant)>,
+    replay_cursor: usize,
     live_pending_path: PathBuf,
+    owner: Option<u64>,
+    dirty_puts: std::collections::HashSet<String>,
+    dirty_deletes: std::collections::HashSet<String>,
     load_issue: Option<String>,
     needs_live_resync: bool,
     persistence_dirty: bool,
 }
+
+fn valid_pending_event(event: &SerializedAgentEvent) -> bool {
+    if uuid::Uuid::parse_str(&event.event_id).is_err() || event.text.len() > MAX_RELAY_MESSAGE_BYTES
+    {
+        return false;
+    }
+    let Ok(message) = serde_json::from_str::<Value>(&event.text) else {
+        return false;
+    };
+    if message.get("event_id").and_then(Value::as_str) != Some(event.event_id.as_str()) {
+        return false;
+    }
+    let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+    if !is_durable_event(kind, event) {
+        return false;
+    }
+    if kind == "live_game_update" {
+        return event
+            .live_stream_id
+            .as_deref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && message.pointer("/data/stream_id").and_then(Value::as_str)
+                == event.live_stream_id.as_deref()
+            && message.pointer("/data/seq").and_then(Value::as_u64) == event.live_seq;
+    }
+    event.live_stream_id.is_none() && event.live_seq.is_none()
+}
+
+#[path = "pending_disk.rs"]
+mod pending_disk;
+use pending_disk::{atomic_pending_write, sync_pending_dir};
 
 fn quarantine_live_pending(path: &std::path::Path) -> String {
     if !path.exists() {
@@ -534,8 +574,59 @@ impl DurableReplayBuffer {
             .join("live-delta-pending.json")
     }
 
-    fn load() -> Self {
-        Self::load_from_path(Self::live_pending_path())
+    fn load_for_owner(owner: Option<u64>, migrate_legacy: bool) -> Self {
+        let legacy = Self::live_pending_path();
+        let root = legacy.parent().unwrap_or(std::path::Path::new("."));
+        let path = root
+            .join("durable-events-v2")
+            .join(
+                owner
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "unbound".into()),
+            )
+            .join("pending.json");
+        let mut replay = Self::load_from_path(path);
+        replay.owner = owner;
+        if owner.is_some()
+            && (legacy.exists()
+                || migrate_legacy
+                    && legacy.parent().is_some_and(|parent| {
+                        fs::read_dir(parent)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Result::ok)
+                            .any(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with(".live-delta-pending-")
+                            })
+                    }))
+        {
+            // The pre-v2 snapshot has no Discord owner. A saved login does not
+            // prove that the old file belongs to it (e.g. after account switch).
+            // Preserve it for manual recovery; never replay across identities.
+            replay.needs_live_resync = true;
+            replay.load_issue =
+                Some("unscoped legacy replay retained; full live snapshot requested".into());
+        }
+        replay
+    }
+
+    fn journal_dir(&self) -> PathBuf {
+        self.live_pending_path.with_extension("events")
+    }
+
+    fn journal_path(&self, event_id: &str) -> PathBuf {
+        // File name cannot contain user-controlled path components.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(event_id.as_bytes());
+        let name = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.journal_dir().join(format!("{name}.json"))
     }
 
     fn load_from_path(path: PathBuf) -> Self {
@@ -601,7 +692,7 @@ impl DurableReplayBuffer {
             match load_result {
                 Ok(events) => {
                     let mut invalid = 0usize;
-                    for event in events.into_iter().take(MAX_DURABLE_REPLAY_EVENTS) {
+                    for event in events.into_iter() {
                         if event.live_stream_id.is_none()
                             || event.live_seq.is_none()
                             || uuid::Uuid::parse_str(&event.event_id).is_err()
@@ -635,14 +726,121 @@ impl DurableReplayBuffer {
             }
         }
 
-        Self {
+        let mut replay = Self {
             pending,
             retry_schedule: HashMap::new(),
+            replay_cursor: 0,
             live_pending_path: path,
+            owner: None,
+            dirty_puts: std::collections::HashSet::new(),
+            dirty_deletes: std::collections::HashSet::new(),
             load_issue,
             needs_live_resync,
             persistence_dirty: false,
+        };
+        let dir = replay.journal_dir();
+        let mut rows = Vec::new();
+        if dir.exists() {
+            match fs::read_dir(&dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let result = (|| -> Result<Option<SerializedAgentEvent>, String> {
+                            let entry = entry.map_err(|e| e.to_string())?;
+                            let path = entry.path();
+                            let temp =
+                                path.file_name()
+                                    .and_then(|v| v.to_str())
+                                    .is_some_and(|name| {
+                                        name.starts_with(".pending-") && name.ends_with(".tmp")
+                                    });
+                            if !temp && path.extension().and_then(|v| v.to_str()) != Some("json") {
+                                return Ok(None);
+                            }
+                            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                            if !meta.is_file()
+                                || meta.file_type().is_symlink()
+                                || meta.len() > MAX_LIVE_PENDING_FILE_BYTES
+                            {
+                                return Err("invalid journal entry metadata".into());
+                            }
+                            let event: SerializedAgentEvent = serde_json::from_slice(
+                                &fs::read(&path).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let target = replay.journal_path(&event.event_id);
+                            if !valid_pending_event(&event) || (!temp && target != path) {
+                                return Err("invalid journal event".into());
+                            }
+                            if event.live_stream_id.is_some() {
+                                let archived = dir
+                                    .join("superseded")
+                                    .join(target.file_name().ok_or("journal name missing")?);
+                                if archived.exists() {
+                                    let saved: SerializedAgentEvent = serde_json::from_slice(
+                                        &fs::read(&archived).map_err(|e| e.to_string())?,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    if saved.event_id != event.event_id || saved.text != event.text
+                                    {
+                                        return Err("conflicting superseded record retained".into());
+                                    }
+                                    fs::remove_file(&path).map_err(|e| e.to_string())?;
+                                    return Ok(None);
+                                }
+                            }
+                            if temp {
+                                if !target.exists() {
+                                    fs::rename(&path, &target).map_err(|e| e.to_string())?;
+                                    sync_pending_dir(&dir).map_err(|e| e.to_string())?;
+                                } else {
+                                    let existing = fs::read(&target).map_err(|e| e.to_string())?;
+                                    let parsed: SerializedAgentEvent =
+                                        serde_json::from_slice(&existing)
+                                            .map_err(|e| e.to_string())?;
+                                    if parsed.text != event.text {
+                                        return Err(
+                                            "conflicting temporary journal entry retained".into()
+                                        );
+                                    }
+                                    fs::remove_file(&path).map_err(|e| e.to_string())?;
+                                }
+                            }
+                            Ok(Some(event))
+                        })();
+                        match result {
+                            Ok(Some(event)) => rows.push(event),
+                            Ok(None) => {}
+                            Err(error) => {
+                                replay.load_issue =
+                                    Some(format!("durable journal entry retained: {error}"));
+                                replay.needs_live_resync = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    replay.load_issue = Some(format!("durable journal read failed: {error}"));
+                    replay.needs_live_resync = true;
+                }
+            }
         }
+        // Keep each live stream in sequence order after restart. Non-live events
+        // are independent and are idempotent by their original event ID.
+        rows.sort_by(|a, b| {
+            (&a.live_stream_id, a.live_seq, &a.event_id).cmp(&(
+                &b.live_stream_id,
+                b.live_seq,
+                &b.event_id,
+            ))
+        });
+        let mut ids: std::collections::HashSet<_> =
+            replay.pending.iter().map(|e| e.event_id.clone()).collect();
+        for event in rows {
+            if ids.insert(event.event_id.clone()) {
+                replay.pending.push_back(event);
+            }
+        }
+        replay
     }
 
     fn take_load_issue(&mut self) -> Option<String> {
@@ -655,94 +853,96 @@ impl DurableReplayBuffer {
 
     async fn persist_live_pending(&mut self) -> Result<(), String> {
         self.persistence_dirty = true;
-        let snapshot = self.clone();
+        let snapshot = Self {
+            pending: self
+                .pending
+                .iter()
+                .filter(|event| self.dirty_puts.contains(&event.event_id))
+                .cloned()
+                .collect(),
+            retry_schedule: HashMap::new(),
+            replay_cursor: 0,
+            live_pending_path: self.live_pending_path.clone(),
+            owner: self.owner,
+            dirty_puts: self.dirty_puts.clone(),
+            dirty_deletes: self.dirty_deletes.clone(),
+            load_issue: None,
+            needs_live_resync: false,
+            persistence_dirty: true,
+        };
+        #[cfg(test)]
+        let _test_gate = REPLAY_TEST_IO_GATE.lock().await;
         REPLAY_DISK_IO
             .run(REPLAY_DISK_TIMEOUT, move || snapshot.write_live_pending())
             .await??;
+        self.dirty_puts.clear();
+        self.dirty_deletes.clear();
         self.persistence_dirty = false;
         Ok(())
     }
 
     fn write_live_pending(&self) -> Result<(), String> {
-        if fs::symlink_metadata(&self.live_pending_path)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err("live delta pending path is a symlink".into());
-        }
-        let live_events = self
+        // Each event has its own atomic, fsynced file. Backlog growth does not
+        // require rewriting a 64 MiB aggregate or evicting another event.
+        for event in self
             .pending
             .iter()
-            .filter(|event| event.live_stream_id.is_some() && event.live_seq.is_some())
-            .collect::<Vec<_>>();
-        let serialized =
-            serde_json::to_vec(&live_events).map_err(|error| format!("serialize: {error}"))?;
-        if serialized.len() as u64 > MAX_LIVE_PENDING_FILE_BYTES {
-            return Err("live delta pending file exceeds size limit".into());
+            .filter(|event| self.dirty_puts.contains(&event.event_id))
+        {
+            let path = self.journal_path(&event.event_id);
+            let bytes = serde_json::to_vec(event).map_err(|e| e.to_string())?;
+            atomic_pending_write(&path, &bytes).map_err(|e| e.to_string())?;
         }
-        let Some(parent) = self.live_pending_path.parent() else {
-            return Err("live delta pending parent missing".into());
-        };
-        fs::create_dir_all(parent).map_err(|error| format!("mkdir: {error}"))?;
-        let temporary = parent.join(format!(".live-delta-pending-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&serialized)?;
-            file.sync_all()?;
-            match fs::remove_file(&self.live_pending_path) {
-                Ok(()) => {}
+        for id in &self.dirty_deletes {
+            let path = self.journal_path(id);
+            match fs::remove_file(&path) {
+                Ok(()) => sync_pending_dir(path.parent().unwrap()).map_err(|e| e.to_string())?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.to_string()),
             }
-            fs::rename(&temporary, &self.live_pending_path)
-        })();
-        if let Err(error) = result {
-            if self.live_pending_path.exists() {
-                let _ = fs::remove_file(&temporary);
-            }
-            return Err(error.to_string());
         }
         Ok(())
     }
 
-    async fn track(&mut self, event: SerializedAgentEvent) -> Result<bool, String> {
+    fn enqueue(&mut self, event: SerializedAgentEvent) -> bool {
         if self
             .pending
             .iter()
             .any(|pending| pending.event_id == event.event_id)
         {
-            return Ok(false);
+            return false;
         }
-        let live_changed = event.live_stream_id.is_some() && event.live_seq.is_some();
-        let dropped = if self.pending.len() >= MAX_DURABLE_REPLAY_EVENTS {
-            if let Some(removed) = self.pending.pop_front() {
-                self.retry_schedule.remove(&removed.event_id);
-            }
-            true
-        } else {
-            false
-        };
-        if !live_changed {
-            self.retry_schedule.insert(event.event_id.clone(), (0, Instant::now() + DURABLE_REPLAY_INTERVAL));
+        let crossed_soft_limit = self.pending.len() == MAX_DURABLE_REPLAY_EVENTS;
+        if event.live_stream_id.is_none() {
+            self.retry_schedule.insert(
+                event.event_id.clone(),
+                (0, Instant::now() + DURABLE_REPLAY_INTERVAL),
+            );
         }
+        self.dirty_deletes.remove(&event.event_id);
+        self.dirty_puts.insert(event.event_id.clone());
         self.pending.push_back(event);
-        if live_changed || dropped {
+        self.persistence_dirty = true;
+        crossed_soft_limit
+    }
+
+    #[cfg(test)]
+    async fn track(&mut self, event: SerializedAgentEvent) -> Result<bool, String> {
+        let crossed = self.enqueue(event);
+        if self.persistence_dirty {
             self.persist_live_pending().await?;
         }
-        Ok(dropped)
+        Ok(crossed)
     }
 
     async fn ack(&mut self, event_id: &str) -> Result<bool, String> {
-        let live_changed = self.pending.iter().any(|event| {
-            event.event_id == event_id && event.live_stream_id.is_some() && event.live_seq.is_some()
-        });
         let before = self.pending.len();
         self.pending.retain(|event| event.event_id != event_id);
         self.retry_schedule.remove(event_id);
         let changed = self.pending.len() != before;
-        if changed && live_changed {
+        if changed {
+            self.dirty_puts.remove(event_id);
+            self.dirty_deletes.insert(event_id.to_owned());
             self.persist_live_pending().await?;
         }
         Ok(changed)
@@ -753,18 +953,71 @@ impl DurableReplayBuffer {
     }
 
     fn due_replays(&self, now: Instant) -> Vec<SerializedAgentEvent> {
-        self.pending.iter().filter(|event| event.live_stream_id.is_some()
-            || self.retry_schedule.get(&event.event_id).is_none_or(|(_, due)| now >= *due))
-            .cloned().collect()
+        self.pending
+            .iter()
+            .filter(|event| {
+                event.live_stream_id.is_some()
+                    || self
+                        .retry_schedule
+                        .get(&event.event_id)
+                        .is_none_or(|(_, due)| now >= *due)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn next_replay_batch(&mut self, now: Instant) -> Vec<SerializedAgentEvent> {
+        const REPLAY_BATCH: usize = 128;
+        let len = self.pending.len();
+        if len == 0 {
+            self.replay_cursor = 0;
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let start = self.replay_cursor % len;
+        for offset in 0..len {
+            let index = (start + offset) % len;
+            let event = &self.pending[index];
+            self.replay_cursor = (index + 1) % len;
+            if event.live_stream_id.is_none()
+                && self
+                    .retry_schedule
+                    .get(&event.event_id)
+                    .is_none_or(|(_, due)| now >= *due)
+            {
+                rows.push(event.clone());
+                if rows.len() >= REPLAY_BATCH / 2 {
+                    break;
+                }
+            }
+        }
+        // Never advance past an unacknowledged earlier live sequence merely
+        // because the batch limit was reached. ACKs release the next window.
+        let mut live: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|event| event.live_stream_id.is_some())
+            .collect();
+        live.sort_by(|a, b| (&a.live_stream_id, a.live_seq).cmp(&(&b.live_stream_id, b.live_seq)));
+        rows.extend(live.into_iter().take(REPLAY_BATCH - rows.len()).cloned());
+        rows
     }
 
     fn mark_replayed(&mut self, event: &SerializedAgentEvent, now: Instant) {
-        if event.live_stream_id.is_some() { return; }
-        let attempts = self.retry_schedule.get(&event.event_id).map_or(1, |(n, _)| n.saturating_add(1)).min(6);
+        if event.live_stream_id.is_some() {
+            return;
+        }
+        let attempts = self
+            .retry_schedule
+            .get(&event.event_id)
+            .map_or(1, |(n, _)| n.saturating_add(1))
+            .min(6);
         let seconds = (30_u64 * (1_u64 << attempts)).min(900);
-        self.retry_schedule.insert(event.event_id.clone(), (attempts, now + Duration::from_secs(seconds)));
+        self.retry_schedule.insert(
+            event.event_id.clone(),
+            (attempts, now + Duration::from_secs(seconds)),
+        );
     }
-
 
     fn pending_summary(&self) -> String {
         let mut items = self
@@ -815,14 +1068,60 @@ impl DurableReplayBuffer {
     }
 
     async fn drop_live_stream(&mut self, stream_id: &str) -> Result<usize, String> {
-        let before = self.pending.len();
+        let events: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|event| event.live_stream_id.as_deref() == Some(stream_id))
+            .cloned()
+            .collect();
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let writes: Vec<_> = events
+            .iter()
+            .map(|event| (self.journal_path(&event.event_id), event.clone()))
+            .collect();
+        let archive = self.journal_dir().join("superseded");
+        {
+            #[cfg(test)]
+            let _test_gate = REPLAY_TEST_IO_GATE.lock().await;
+            REPLAY_DISK_IO
+                .run(REPLAY_DISK_TIMEOUT, move || -> Result<(), String> {
+                    fs::create_dir_all(&archive).map_err(|e| e.to_string())?;
+                    for (path, event) in writes {
+                        let dest = archive.join(path.file_name().ok_or("journal name missing")?);
+                        // If the active write was not yet durable, retain the in-memory event first.
+                        if !dest.exists() {
+                            let bytes = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
+                            atomic_pending_write(&dest, &bytes).map_err(|e| e.to_string())?;
+                        } else {
+                            let saved: SerializedAgentEvent = serde_json::from_slice(
+                                &fs::read(&dest).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if saved.event_id != event.event_id || saved.text != event.text {
+                                return Err("superseded event mismatch".into());
+                            }
+                        }
+                        match fs::remove_file(&path) {
+                            Ok(()) => sync_pending_dir(path.parent().unwrap())
+                                .map_err(|e| e.to_string())?,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    }
+                    Ok(())
+                })
+                .await??;
+        }
+        for event in &events {
+            self.dirty_puts.remove(&event.event_id);
+            self.dirty_deletes.remove(&event.event_id);
+        }
         self.pending
             .retain(|event| event.live_stream_id.as_deref() != Some(stream_id));
-        let removed = before.saturating_sub(self.pending.len());
-        if removed > 0 {
-            self.persist_live_pending().await?;
-        }
-        Ok(removed)
+        self.persistence_dirty = !self.dirty_puts.is_empty() || !self.dirty_deletes.is_empty();
+        Ok(events.len())
     }
 }
 
@@ -1506,10 +1805,11 @@ async fn run_supervisor(
     let mut attempt = 0_u32;
     // Never treat a timed-out load as an empty journal: retry without losing
     // persisted events, and keep manual stop responsive during disk trouble.
+    let replay_owner = session.bound_discord_id;
     let mut durable_replay = loop {
         let loaded = tokio::select! {
             _ = stop_rx.changed() => return,
-            loaded = REPLAY_DISK_IO.run(REPLAY_DISK_TIMEOUT, DurableReplayBuffer::load) => loaded,
+            loaded = REPLAY_DISK_IO.run(REPLAY_DISK_TIMEOUT, move || DurableReplayBuffer::load_for_owner(replay_owner, true)) => loaded,
         };
         match loaded {
             Ok(replay) => break replay,
@@ -2085,7 +2385,8 @@ async fn connect_once(
     );
     durable_replay_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut replay_recovery_tick = interval_at(
-        Instant::now() + Duration::from_secs(60), Duration::from_secs(300),
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(300),
     );
     replay_recovery_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut replay_recovery_task: Option<AbortTaskOnDrop> = None;
@@ -2259,7 +2560,13 @@ async fn connect_once(
                                     )
                                     .await;
                                 if replayed < expected {
-                                    let removed = durable_replay.drop_live_stream(stream_id).await.unwrap_or(0);
+                                    let removed = match durable_replay.drop_live_stream(stream_id).await {
+                                        Ok(removed) => removed,
+                                        Err(error) => {
+                                            state.report_unexpected_error("relay", "durable_resync_archive_failed", error).await;
+                                            continue;
+                                        }
+                                    };
                                     state
                                         .record_flight(
                                             "live_delta_resync",
@@ -2273,7 +2580,13 @@ async fn connect_once(
                                 }
                             }
                             IncomingMessage::LiveDeltaResync { stream_id } => {
-                                let removed = durable_replay.drop_live_stream(stream_id).await.unwrap_or(0);
+                                let removed = match durable_replay.drop_live_stream(stream_id).await {
+                                        Ok(removed) => removed,
+                                        Err(error) => {
+                                            state.report_unexpected_error("relay", "durable_resync_archive_failed", error).await;
+                                            continue;
+                                        }
+                                    };
                                 state
                                     .record_flight(
                                         "live_delta_resync",
@@ -2412,6 +2725,11 @@ async fn connect_once(
                                     &lcu_poll_worker.live_game_polling,
                                 )
                                 .await?;
+                                if durable_replay.owner != Some(discord_id) {
+                                    if durable_replay.persistence_dirty { durable_replay.persist_live_pending().await.map_err(|e| AgentError::Relay(format!("pending owner switch: {e}").into()))?; }
+                                    *durable_replay = REPLAY_DISK_IO.run(REPLAY_DISK_TIMEOUT, move || DurableReplayBuffer::load_for_owner(Some(discord_id), false)).await.map_err(|e| AgentError::Relay(format!("pending owner load: {e}").into()))?;
+                                    if let Some(issue) = durable_replay.take_load_issue() { state.report_diagnostic("live_delta", "pending_load_issue", issue).await; }
+                                }
                                 session_bound = true;
                                 session_new_device = is_new_device;
                                 if diagnostic_log_chunks_enabled {
@@ -2876,7 +3194,26 @@ async fn connect_once(
             }
             Some(batch) = lcu_poll_rx.recv(), if session_bound => {
                 mark_relay_branch(13);
-                for (message_type, data) in batch.events {
+                let mut staged_events = HashMap::new();
+                if durable_replay_enabled {
+                    for (index, (message_type, data)) in batch.events.iter().enumerate() {
+                        if !matches!(*message_type, "match_eog" | "guild_match_eog" | "match_rofl" | "spectator_watch_unknown" | "live_game_update") { continue; }
+                        let Some(event) = serialize_agent_event(message_type, data.clone())? else { continue; };
+                        if is_durable_event(message_type, &event) {
+                            if durable_replay.enqueue(event.clone()) {
+                                state.log(app, "durable replay 4096건 초과 — 기존 이벤트를 삭제하지 않고 디스크 보존").await;
+                            }
+                            staged_events.insert(index, event);
+                        }
+                    }
+                    if durable_replay.persistence_dirty {
+                        if let Err(error) = durable_replay.persist_live_pending().await {
+                            state.record_flight("live_delta_persist_error", format!("track error={error}")).await;
+                            state.report_unexpected_error("relay", "durable_pending_write_failed", error).await;
+                        }
+                    }
+                }
+                for (index, (message_type, data)) in batch.events.into_iter().enumerate() {
                     if message_type == "league_presence_update" {
                         // Ephemeral presence: no durable replay or account IDs in logs.
                         let data = if state.config.read().await.share_league_online_status { data } else { json!({"online": false}) };
@@ -3011,25 +3348,13 @@ async fn connect_once(
                                 .or_else(|| data.pointer("/state/participants").and_then(Value::as_array))
                                 .map_or(0, Vec::len)
                         });
-                    let Some(event) = serialize_agent_event(message_type, data)? else {
+                    let Some(event) = (match staged_events.remove(&index) {
+                        Some(event) => Some(event),
+                        None => serialize_agent_event(message_type, data)?,
+                    }) else {
                         state.log(app, "LCU 이벤트가 Relay 크기 제한을 초과해 생략됨").await;
                         continue;
                     };
-                    if durable_replay_enabled && is_durable_event(message_type, &event) {
-                        match durable_replay.track(event.clone()).await {
-                            Ok(true) => {
-                                state.log(app, "durable replay buffer가 가득 차 가장 오래된 이벤트를 제거함").await;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                state.record_flight(
-                                    "live_delta_persist_error",
-                                    format!("track error={error}"),
-                                ).await;
-                                state.log(app, format!("live delta pending 저장 실패: {error}")).await;
-                            }
-                        }
-                    }
                     send_shared_relay_message(
                         &writer,
                         Message::Text(event.text.into()),
@@ -3794,8 +4119,12 @@ async fn delete_uploaded_auto_replay(
 
 fn recovery_replay_filename_matches(name: &str, game_id: &str) -> bool {
     let path = std::path::Path::new(name);
-    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("rofl"))
-        && path.file_stem().and_then(|stem| stem.to_str())
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rofl"))
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
             .is_some_and(|stem| stem.rsplit(['-', '_']).next() == Some(game_id))
 }
 
@@ -3808,58 +4137,117 @@ async fn recover_missing_replays(
     state: &Arc<AppState>,
 ) -> AgentResult<()> {
     use crate::lcu::{collect_replay_file, RoflMatchHint};
-    let Some(lockfile) = lockfile_path_nonblocking(config).await.map_err(AgentError::Lcu)? else { return Ok(()); };
+    let Some(lockfile) = lockfile_path_nonblocking(config)
+        .await
+        .map_err(AgentError::Lcu)?
+    else {
+        return Ok(());
+    };
     let lcu = LcuClient::from_lockfile(&lockfile)
         .or_else(|_| LcuClient::from_lockfile_legacy(&lockfile))?;
     let idle = |phase: &str| matches!(phase, "Lobby" | "None");
-    if !idle(&lcu.gameflow_phase().await?) { return Ok(()); }
+    if !idle(&lcu.gameflow_phase().await?) {
+        return Ok(());
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| AgentError::Relay("ROFL recovery HTTP client failed".into()))?;
-    let response = http.get(config.replay_recovery_targets_url(session_id)?)
-        .header("x-yummi-ws-token", ws_token).send().await
+    let response = http
+        .get(config.replay_recovery_targets_url(session_id)?)
+        .header("x-yummi-ws-token", ws_token)
+        .send()
+        .await
         .map_err(|_| AgentError::Relay("ROFL recovery lookup failed".into()))?;
     // Older Relay deployments don't yet expose this optional endpoint.
-    if response.status().as_u16() == 404 { return Ok(()); }
-    let body: Value = response.error_for_status()
+    if response.status().as_u16() == 404 {
+        return Ok(());
+    }
+    let body: Value = response
+        .error_for_status()
         .map_err(|_| AgentError::Relay("ROFL recovery lookup rejected".into()))?
-        .json().await.map_err(|_| AgentError::Relay("ROFL recovery response invalid".into()))?;
-    let Some(ids) = body.get("gameIds").and_then(Value::as_array) else { return Ok(()); };
+        .json()
+        .await
+        .map_err(|_| AgentError::Relay("ROFL recovery response invalid".into()))?;
+    let Some(ids) = body.get("gameIds").and_then(Value::as_array) else {
+        return Ok(());
+    };
     for game_id in ids.iter().take(5).filter_map(Value::as_str) {
-        if !(6..=16).contains(&game_id.len()) || !game_id.bytes().all(|c| c.is_ascii_digit()) { continue; }
-        if !idle(&lcu.gameflow_phase().await?) { break; }
-        if !check_replay_upload_needed(config, session_id, ws_token, game_id).await? { continue; }
+        if !(6..=16).contains(&game_id.len()) || !game_id.bytes().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if !idle(&lcu.gameflow_phase().await?) {
+            break;
+        }
+        if !check_replay_upload_needed(config, session_id, ws_token, game_id).await? {
+            continue;
+        }
         let mut hint = RoflMatchHint::from_eog(game_id.to_owned(), &Value::Null);
-        if let Ok(Some(dir)) = lcu.replay_directory().await { hint.set_replay_dir(&dir); }
+        if let Ok(Some(dir)) = lcu.replay_directory().await {
+            hint.set_replay_dir(&dir);
+        }
         let mut requested = false;
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(60) {
-            if !idle(&lcu.gameflow_phase().await?) { return Ok(()); }
+            if !idle(&lcu.gameflow_phase().await?) {
+                return Ok(());
+            }
             let worker_hint = hint.clone();
-            let collected = timeout(Duration::from_secs(10),
-                tokio::task::spawn_blocking(move || collect_replay_file(&worker_hint))).await;
+            let collected = timeout(
+                Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || collect_replay_file(&worker_hint)),
+            )
+            .await;
             if let Ok(Ok(Ok(Some(file)))) = collected {
-                let name = file.path.file_name().and_then(|v| v.to_str())
-                    .unwrap_or("replay.rofl").to_owned();
+                let name = file
+                    .path
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("replay.rofl")
+                    .to_owned();
                 // Only use an exact game-id filename, never roster-only matching.
-                if !recovery_replay_filename_matches(&name, game_id) { break; }
+                if !recovery_replay_filename_matches(&name, game_id) {
+                    break;
+                }
                 let upload = ReplayUploadRequest {
-                    game_id: game_id.to_owned(), path: file.path, file_name: name,
-                    file_size: file.size, file_modified_at_ms: file.modified_at_ms,
-                    delete_after_upload: false, baseline_league_process_ids: Vec::new(),
+                    game_id: game_id.to_owned(),
+                    path: file.path,
+                    file_name: name,
+                    file_size: file.size,
+                    file_modified_at_ms: file.modified_at_ms,
+                    delete_after_upload: false,
+                    baseline_league_process_ids: Vec::new(),
                 };
                 match upload_replay_file(config, session_id, ws_token, &upload).await {
-                    Ok(outcome) => state.record_flight("rofl_recovery", format!("game_id={game_id} outcome={outcome:?}")).await,
-                    Err(error) => state.record_flight("rofl_recovery", format!("game_id={game_id} upload_failed={error}")).await,
+                    Ok(outcome) => {
+                        state
+                            .record_flight(
+                                "rofl_recovery",
+                                format!("game_id={game_id} outcome={outcome:?}"),
+                            )
+                            .await
+                    }
+                    Err(error) => {
+                        state
+                            .record_flight(
+                                "rofl_recovery",
+                                format!("game_id={game_id} upload_failed={error}"),
+                            )
+                            .await
+                    }
                 }
                 break;
             }
             if !requested {
                 requested = true;
                 if let Err(error) = lcu.download_history_replay(game_id).await {
-                    state.record_flight("rofl_recovery", format!("game_id={game_id} download_failed={error}")).await;
+                    state
+                        .record_flight(
+                            "rofl_recovery",
+                            format!("game_id={game_id} download_failed={error}"),
+                        )
+                        .await;
                     break;
                 }
             }
@@ -3954,35 +4342,48 @@ async fn oneoff_rofl_backfill(
     if !check_replay_upload_needed(config, session_id, ws_token, game_id).await? {
         return Ok(ReplayUploadOutcome::NotNeeded);
     }
-    let path = lockfile_path_nonblocking(config).await
+    let path = lockfile_path_nonblocking(config)
+        .await
         .map_err(AgentError::Relay)?
         .ok_or_else(|| AgentError::Relay("League Client is not connected".into()))?;
-    let client = LcuClient::from_lockfile(&path)
-        .or_else(|_| LcuClient::from_lockfile_legacy(&path))?;
+    let client =
+        LcuClient::from_lockfile(&path).or_else(|_| LcuClient::from_lockfile_legacy(&path))?;
     let mut hint = RoflMatchHint::from_eog(game_id.to_owned(), &Value::Null);
     if let Ok(Some(dir)) = client.replay_directory().await {
         hint.set_replay_dir(&dir);
     }
     let initial_hint = hint.clone();
     let mut file = tokio::task::spawn_blocking(move || collect_replay_file(&initial_hint))
-        .await.map_err(|error| AgentError::Relay(format!("replay lookup failed: {error}")))?
-        .ok().flatten();
+        .await
+        .map_err(|error| AgentError::Relay(format!("replay lookup failed: {error}")))?
+        .ok()
+        .flatten();
     if file.is_none() {
         client.download_history_replay(game_id).await?;
         for _ in 0..35 {
             sleep(Duration::from_secs(2)).await;
             let next_hint = hint.clone();
             file = tokio::task::spawn_blocking(move || collect_replay_file(&next_hint))
-                .await.map_err(|error| AgentError::Relay(format!("replay lookup failed: {error}")))?
-                .ok().flatten();
-            if file.is_some() { break; }
+                .await
+                .map_err(|error| AgentError::Relay(format!("replay lookup failed: {error}")))?
+                .ok()
+                .flatten();
+            if file.is_some() {
+                break;
+            }
         }
     }
-    let file = file.ok_or_else(|| AgentError::Relay(
-        format!("Riot replay download not available for game {game_id}"),
-    ))?;
-    let file_name = file.path.file_name()
-        .and_then(|name| name.to_str()).unwrap_or("replay.rofl").to_owned();
+    let file = file.ok_or_else(|| {
+        AgentError::Relay(format!(
+            "Riot replay download not available for game {game_id}"
+        ))
+    })?;
+    let file_name = file
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("replay.rofl")
+        .to_owned();
     let upload = ReplayUploadRequest {
         game_id: game_id.to_owned(),
         path: file.path,
@@ -4107,10 +4508,12 @@ fn serialize_agent_event(
 }
 
 fn is_durable_event(message_type: &str, event: &SerializedAgentEvent) -> bool {
-    matches!(message_type, "match_eog" | "guild_match_eog" | "match_rofl" | "spectator_watch_unknown")
-        || (message_type == "live_game_update"
-            && event.live_stream_id.is_some()
-            && event.live_seq.is_some())
+    matches!(
+        message_type,
+        "match_eog" | "guild_match_eog" | "match_rofl" | "spectator_watch_unknown"
+    ) || (message_type == "live_game_update"
+        && event.live_stream_id.is_some()
+        && event.live_seq.is_some())
 }
 
 async fn replay_durable_events<S>(
@@ -4121,7 +4524,7 @@ where
     S: futures_util::Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let events = replay.due_replays(Instant::now());
+    let events = replay.next_replay_batch(Instant::now());
     for event in &events {
         send_shared_relay_message(
             websocket,
@@ -4264,7 +4667,11 @@ fn event_summary(message_type: &str, data: &Value) -> String {
     }
 }
 
-fn connection_phase_stuck(state: RelayConnectionState, state_age: Duration, network_age: Option<Duration>) -> bool {
+fn connection_phase_stuck(
+    state: RelayConnectionState,
+    state_age: Duration,
+    network_age: Option<Duration>,
+) -> bool {
     if state_age < RELAY_HARD_REVIVE_CONNECTING_AFTER {
         return false;
     }
@@ -4272,7 +4679,9 @@ fn connection_phase_stuck(state: RelayConnectionState, state_age: Duration, netw
     // whether to link Discord. Valid pong traffic proves it is not stuck.
     match state {
         RelayConnectionState::Connecting => true,
-        RelayConnectionState::Authenticating => network_age.is_none_or(|age| age >= RELAY_HARD_REVIVE_CONNECTING_AFTER),
+        RelayConnectionState::Authenticating => {
+            network_age.is_none_or(|age| age >= RELAY_HARD_REVIVE_CONNECTING_AFTER)
+        }
         _ => false,
     }
 }
@@ -4533,10 +4942,22 @@ async fn wait_for_retry(stop_rx: &mut watch::Receiver<bool>, delay: Duration) ->
 mod tests {
     #[test]
     fn recovered_replay_requires_exact_game_id() {
-        assert!(super::recovery_replay_filename_matches("KR-8480448429.rofl", "8480448429"));
-        assert!(super::recovery_replay_filename_matches("8480448429.ROFL", "8480448429"));
-        assert!(!super::recovery_replay_filename_matches("KR-18480448429.rofl", "8480448429"));
-        assert!(!super::recovery_replay_filename_matches("KR-8480448429.rofl.tmp", "8480448429"));
+        assert!(super::recovery_replay_filename_matches(
+            "KR-8480448429.rofl",
+            "8480448429"
+        ));
+        assert!(super::recovery_replay_filename_matches(
+            "8480448429.ROFL",
+            "8480448429"
+        ));
+        assert!(!super::recovery_replay_filename_matches(
+            "KR-18480448429.rofl",
+            "8480448429"
+        ));
+        assert!(!super::recovery_replay_filename_matches(
+            "KR-8480448429.rofl.tmp",
+            "8480448429"
+        ));
     }
 
     use super::*;
@@ -4612,10 +5033,14 @@ mod tests {
         DurableReplayBuffer {
             pending: VecDeque::new(),
             retry_schedule: HashMap::new(),
+            replay_cursor: 0,
             live_pending_path: std::env::temp_dir().join(format!(
                 "yummi-live-pending-test-{}.json",
                 uuid::Uuid::new_v4()
             )),
+            owner: Some(42),
+            dirty_puts: std::collections::HashSet::new(),
+            dirty_deletes: std::collections::HashSet::new(),
             load_issue: None,
             needs_live_resync: false,
             persistence_dirty: false,
@@ -4736,16 +5161,37 @@ mod tests {
     #[test]
     fn healthy_login_wait_does_not_trigger_hard_revive() {
         let long = Duration::from_secs(600);
-        assert!(!connection_phase_stuck(RelayConnectionState::Authenticating, long, Some(Duration::from_secs(5))));
-        assert!(connection_phase_stuck(RelayConnectionState::Authenticating, long, Some(Duration::from_secs(60))));
-        assert!(connection_phase_stuck(RelayConnectionState::Connecting, long, None));
-        assert!(!connection_phase_stuck(RelayConnectionState::Authenticating, Duration::from_secs(5), None));
+        assert!(!connection_phase_stuck(
+            RelayConnectionState::Authenticating,
+            long,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(connection_phase_stuck(
+            RelayConnectionState::Authenticating,
+            long,
+            Some(Duration::from_secs(60))
+        ));
+        assert!(connection_phase_stuck(
+            RelayConnectionState::Connecting,
+            long,
+            None
+        ));
+        assert!(!connection_phase_stuck(
+            RelayConnectionState::Authenticating,
+            Duration::from_secs(5),
+            None
+        ));
     }
 
     #[tokio::test]
     async fn non_live_replays_back_off_without_delaying_stream_repair() {
         let mut replay = test_replay_buffer();
-        let event = SerializedAgentEvent { event_id: "retry".into(), text: "payload".into(), live_stream_id: None, live_seq: None };
+        let event = SerializedAgentEvent {
+            event_id: "retry".into(),
+            text: "payload".into(),
+            live_stream_id: None,
+            live_seq: None,
+        };
         replay.track(event.clone()).await.unwrap();
         let now = Instant::now();
         assert!(replay.due_replays(now).is_empty());
@@ -4873,6 +5319,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn durable_eog_and_rofl_survive_restart_until_ack() {
+        let mut replay = test_replay_buffer();
+        for kind in ["match_eog", "guild_match_eog", "match_rofl"] {
+            let event = serialize_agent_event(kind, json!({"gameId": 123}))
+                .unwrap()
+                .unwrap();
+            replay.track(event).await.unwrap();
+        }
+        let mut restored = DurableReplayBuffer::load_from_path(replay.live_pending_path.clone());
+        assert_eq!(restored.len(), 3);
+        let id = restored.pending.front().unwrap().event_id.clone();
+        restored.ack(&id).await.unwrap();
+        let restored = DurableReplayBuffer::load_from_path(replay.live_pending_path.clone());
+        assert_eq!(restored.len(), 2);
+        assert!(!restored.pending.iter().any(|event| event.event_id == id));
+        let _ = fs::remove_dir_all(replay.journal_dir());
+    }
+
+    #[test]
+    fn interrupted_event_file_is_recovered_without_duplicate() {
+        let replay = test_replay_buffer();
+        let event = serialize_agent_event("match_rofl", json!({"gameId": 123}))
+            .unwrap()
+            .unwrap();
+        fs::create_dir_all(replay.journal_dir()).unwrap();
+        let temp = replay.journal_dir().join(".pending-interrupted.tmp");
+        fs::write(&temp, serde_json::to_vec(&event).unwrap()).unwrap();
+        let loaded = DurableReplayBuffer::load_from_path(replay.live_pending_path.clone());
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.journal_path(&event.event_id).exists());
+        assert!(!temp.exists());
+        let _ = fs::remove_dir_all(replay.journal_dir());
+    }
+
+    #[tokio::test]
+    async fn queue_soft_limit_does_not_evict_old_events() {
+        let mut replay = test_replay_buffer();
+        for index in 0..MAX_DURABLE_REPLAY_EVENTS {
+            replay.pending.push_back(SerializedAgentEvent {
+                event_id: format!("old-{index}"),
+                text: "payload".into(),
+                live_stream_id: None,
+                live_seq: None,
+            });
+        }
+        let event = serialize_agent_event("match_rofl", json!({"gameId": 123}))
+            .unwrap()
+            .unwrap();
+        assert!(replay.track(event.clone()).await.unwrap());
+        assert_eq!(replay.len(), MAX_DURABLE_REPLAY_EVENTS + 1);
+        assert_eq!(replay.pending.front().unwrap().event_id, "old-0");
+        assert!(replay.journal_path(&event.event_id).exists());
+        let _ = fs::remove_dir_all(replay.journal_dir());
+    }
+
+    #[tokio::test]
     async fn pending_replay_summary_identifies_event_without_logging_payload() {
         let mut replay = test_replay_buffer();
         let event = serialize_agent_event(
@@ -4912,22 +5414,21 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].live_seq, Some(20));
         assert_eq!(events[1].live_seq, Some(21));
-        assert!(replay.live_pending_path.exists());
-        let persisted: Vec<SerializedAgentEvent> =
-            serde_json::from_slice(&fs::read(&replay.live_pending_path).unwrap()).unwrap();
-        assert_eq!(persisted.len(), 3);
+        assert!(replay.journal_dir().exists());
+        assert_eq!(fs::read_dir(replay.journal_dir()).unwrap().count(), 3);
 
         // A failed ACK persistence must retain dirty state and be retryable.
         let original_path = replay.live_pending_path.clone();
+        fs::write(&original_path, b"not a directory").unwrap();
         replay.live_pending_path = original_path.join("invalid-child.json");
+        // Force a dirty put so failure cannot be mistaken for an idempotent missing ACK file.
+        replay.dirty_puts.insert(events[1].event_id.clone());
         assert!(replay.ack(&events[0].event_id).await.is_err());
         assert!(replay.persistence_dirty);
         replay.live_pending_path = original_path;
         replay.persist_live_pending().await.unwrap();
         assert!(!replay.persistence_dirty);
-        let persisted: Vec<SerializedAgentEvent> =
-            serde_json::from_slice(&fs::read(&replay.live_pending_path).unwrap()).unwrap();
-        assert_eq!(persisted.len(), 2);
+        assert_eq!(fs::read_dir(replay.journal_dir()).unwrap().count(), 2);
         assert_eq!(
             replay
                 .drop_live_stream("123e4567-e89b-42d3-a456-426614174000")
@@ -4938,6 +5439,8 @@ mod tests {
         assert!(replay
             .live_range("123e4567-e89b-42d3-a456-426614174000", 20, 22)
             .is_empty());
+        assert!(replay.journal_dir().join("superseded").exists());
+        let _ = fs::remove_dir_all(replay.journal_dir());
         let _ = fs::remove_file(&replay.live_pending_path);
     }
 
