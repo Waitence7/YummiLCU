@@ -12,7 +12,6 @@ import asyncio
 import json
 import logging
 import time
-import uuid
 from collections import OrderedDict
 from typing import Any
 
@@ -138,9 +137,10 @@ async def observe_agent_event(
         try:
             await _batcher.record(uid, name, when, byte_count, session_id, connection_id)
         except Exception:
-            _audit_logger.exception("agent event batch record failed; falling back to immediate write")
-        else:
-            return
+            # A response can be lost after Redis applied the stage. Do not
+            # double-count by blindly replaying the same increment directly.
+            _audit_logger.exception("agent event durable stage failed; storage outcome unknown")
+        return
     if not hasattr(r, "pipeline"):
         return
     pipe = r.pipeline()
@@ -207,89 +207,103 @@ async def agent_state_map(r: redis.Redis, discord_ids: list[int]) -> dict[int, d
     return {uid: dict(row or {}) for uid, row in zip(ids, rows, strict=True)}
 
 
-# Batching is scoped to the live Redis client. Tests and standalone helpers keep
-# their original immediate-write behavior. Reuse batch IDs after ambiguous
-# network failures so increment commands cannot be applied twice.
+# Stage compact aggregates in Redis itself instead of process-local memory.
+# An event updates one hash; a Lua drain merges a user's aggregate atomically.
+# AOF protects staged counters across Relay crashes and redeployments.
 _audit_logger = logging.getLogger("yummi_lcu.relay.audit_batch")
 _BATCH_INTERVAL = 30
-_BATCH_MAX_EVENTS = 4096
-_BATCH_LUA = """
-if tonumber(redis.call('GET', KEYS[1]) or '0') >= tonumber(ARGV[4]) then return 0 end
-local records = cjson.decode(ARGV[1])
-local latest = cjson.decode(ARGV[2])
-redis.call('SADD', KEYS[2], ARGV[3])
-for name, row in pairs(records) do
-  local prefix = name .. '.'
+_STAGE_PREFIX = "lcu:agent_audit_stage:v2:"
+_STAGE_LUA = """
+local name = ARGV[1]
+local when = tonumber(ARGV[2])
+local bytes = tonumber(ARGV[3])
+local raw = redis.call('HGET', KEYS[1], name)
+local row = raw and cjson.decode(raw) or {0, 0, when, when}
+row[1] = row[1] + 1
+row[2] = row[2] + bytes
+row[3] = math.min(row[3], when)
+row[4] = math.max(row[4], when)
+local raw_latest = redis.call('HGET', KEYS[1], '!latest')
+local latest = raw_latest and cjson.decode(raw_latest) or nil
+if not latest or when >= latest[2] then
+  latest = {name, when, cjson.decode(ARGV[4]), cjson.decode(ARGV[5])}
+  redis.call('HSET', KEYS[1], name, cjson.encode(row), '!latest', cjson.encode(latest))
+else
+  redis.call('HSET', KEYS[1], name, cjson.encode(row))
+end
+return 1
+"""
+_DRAIN_LUA = """
+local values = redis.call('HGETALL', KEYS[1])
+if #values == 0 then return 0 end
+local records = {}
+local latest = nil
+-- Validate before mutation: Lua errors do not roll back prior commands.
+for i=1,#values,2 do
+  local name = values[i]
+  local row = cjson.decode(values[i+1])
+  if name == '!latest' then latest = row
+  else
+    local prefix = name .. '.'
+    local count = tonumber(redis.call('HGET', KEYS[3], prefix .. 'count') or '0')
+    local bytes = tonumber(redis.call('HGET', KEYS[3], prefix .. 'bytes') or '0')
+    local first = tonumber(redis.call('HGET', KEYS[3], prefix .. 'first_at_ms') or '0')
+    local last = tonumber(redis.call('HGET', KEYS[3], prefix .. 'last_at_ms') or '0')
+    if not count or not bytes or not first or not last then return redis.error_reply('invalid audit counter') end
+    if count + row[1] >= 9007199254740992 or bytes + row[2] >= 9007199254740992 then return redis.error_reply('audit counter overflow') end
+    records[#records+1] = {prefix, row, first, last}
+  end
+end
+local state_last = tonumber(redis.call('HGET', KEYS[4], 'last_event_at_ms') or '0')
+if not state_last then return redis.error_reply('invalid audit state timestamp') end
+redis.call('SADD', KEYS[2], ARGV[1])
+for _, record in ipairs(records) do
+  local prefix, row, first, last = unpack(record)
   redis.call('HINCRBY', KEYS[3], prefix .. 'count', row[1])
   if row[2] > 0 then redis.call('HINCRBY', KEYS[3], prefix .. 'bytes', row[2]) end
-  local first = tonumber(redis.call('HGET', KEYS[3], prefix .. 'first_at_ms') or '0')
-  local last = tonumber(redis.call('HGET', KEYS[3], prefix .. 'last_at_ms') or '0')
   if first == 0 or row[3] < first then redis.call('HSET', KEYS[3], prefix .. 'first_at_ms', row[3]) end
   if row[4] > last then redis.call('HSET', KEYS[3], prefix .. 'last_at_ms', row[4]) end
 end
-local state_last = tonumber(redis.call('HGET', KEYS[4], 'last_event_at_ms') or '0')
-if latest[2] >= state_last then
+if latest and latest[2] >= state_last then
   redis.call('HSET', KEYS[4], 'last_event_type', latest[1], 'last_event_at_ms', latest[2])
   if latest[3] ~= cjson.null then redis.call('HSET', KEYS[4], 'last_event_session_id', latest[3]) end
   if latest[4] ~= cjson.null then redis.call('HSET', KEYS[4], 'last_event_connection_id', latest[4]) end
 end
-redis.call('SET', KEYS[1], ARGV[4], 'EX', 86400)
-return 1
+redis.call('DEL', KEYS[1])
+return #records
 """
 
 
 class AuditBatcher:
     def __init__(self, r: redis.Redis):
         self.redis = r
-        self.pending: dict[int, dict[str, list[int]]] = {}
-        self.latest: dict[int, tuple] = {}
-        self.inflight: list[tuple[int, int, dict, tuple]] = []
-        self.worker_id = uuid.uuid4().hex
-        self.batch_seq = 0
         self.registered: set[int] = set()
         self.lock = asyncio.Lock()
-        self.size = 0
+        self.stage = r.register_script(_STAGE_LUA)
+        self.drain = r.register_script(_DRAIN_LUA)
 
     async def record(self, uid: int, name: str, when: int, byte_count: int, session_id: str | None, connection_id: str | None):
-        rows = self.pending.get(uid)
-        if rows is None or name not in rows:
-            if self.size >= _BATCH_MAX_EVENTS:
-                # Keep the live Relay path available. Flush under backpressure
-                # rather than dropping compact counters silently.
-                await self.flush()
-            rows = self.pending.setdefault(uid, {})
-        if name not in rows:
-            rows[name] = [0, 0, when, when]
-            self.size += 1
-        row = rows[name]
-        row[0] += 1
-        row[1] += byte_count
-        row[2] = min(row[2], when)
-        row[3] = max(row[3], when)
-        if uid not in self.latest or when >= self.latest[uid][1]:
-            self.latest[uid] = (name, when, str(session_id)[:128] if session_id is not None else None, str(connection_id)[:128] if connection_id is not None else None)
+        await self.stage(keys=[f"{_STAGE_PREFIX}{uid}"], args=[name, when, byte_count,
+            json.dumps(str(session_id)[:128] if session_id is not None else None),
+            json.dumps(str(connection_id)[:128] if connection_id is not None else None)])
 
     async def flush(self):
         async with self.lock:
-            if self.pending:
-                self.batch_seq += 1
-                self.inflight.extend((uid, self.batch_seq, records, self.latest[uid]) for uid, records in self.pending.items())
-                self.pending, self.latest, self.size = {}, {}, 0
-            while self.inflight:
-                batch = self.inflight[:64]
-                pipe = self.redis.pipeline(transaction=False)
-                for uid, batch_id, records, latest in batch:
-                    pipe.eval(_BATCH_LUA, 4, f"lcu:agent_audit_batch:v1:{self.worker_id}:{uid}", LCU_AGENT_AUDIT_USERS_KEY, _event_stats_key(uid), _state_key(uid), json.dumps(records), json.dumps(latest), str(uid), str(batch_id))
-                await pipe.execute()
-                del self.inflight[:len(batch)]
+            async for raw in self.redis.scan_iter(match=_STAGE_PREFIX + "*", count=128):
+                key = raw.decode() if isinstance(raw, bytes) else raw
+                suffix = key.removeprefix(_STAGE_PREFIX)
+                if not suffix.isdecimal() or int(suffix) <= 0:
+                    continue
+                uid = int(suffix)
+                await self.drain(keys=[key, LCU_AGENT_AUDIT_USERS_KEY, _event_stats_key(uid), _state_key(uid)], args=[str(uid)])
 
     async def run(self):
         while True:
-            await asyncio.sleep(_BATCH_INTERVAL)
             try:
                 await self.flush()
             except Exception:
-                _audit_logger.exception("agent audit batch flush failed; retaining pending counters")
+                _audit_logger.exception("agent audit batch flush failed; retaining staged counters")
+            await asyncio.sleep(_BATCH_INTERVAL)
 
 
 _batcher: AuditBatcher | None = None

@@ -27,6 +27,7 @@ use crate::{
 
 const DEFAULT_DISCORD_APPLICATION_ID: &str = "1491092609001722106";
 const PRESENCE_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const PRESENCE_FAILURE_GRACE: Duration = Duration::from_secs(20);
 const DISCORD_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const DISCORD_MIN_PUBLISH_INTERVAL: Duration = Duration::from_secs(15);
 const DISCORD_FAILURE_RECONNECT_THRESHOLD: u8 = 3;
@@ -638,6 +639,7 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
     let mut pending_join_requests: HashMap<u64, PendingJoinRequest> = HashMap::new();
     let mut next_match_context_refresh = Instant::now();
     let mut game_clock = PresenceGameClock::default();
+    let mut last_confirmed_presence: Option<(Instant, PresenceSnapshot)> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -696,7 +698,7 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
                 .await;
         }
 
-        let mut snapshot = detect_presence(
+        let observation = detect_presence(
             &state,
             &config,
             &mut champion_summary,
@@ -704,6 +706,12 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
             match_join_url,
         )
         .await;
+        let confirmed = observation.is_ok();
+        let mut snapshot = retained_presence(
+            observation,
+            last_confirmed_presence.as_ref(),
+            Instant::now(),
+        );
         if let Some(current) = snapshot.as_mut() {
             if matches!(
                 current.phase_key.as_str(),
@@ -727,9 +735,12 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
                 game_clock = PresenceGameClock::default();
             }
         }
+        if confirmed {
+            last_confirmed_presence = snapshot.clone().map(|value| (Instant::now(), value));
+        }
         let context_refresh_now = Instant::now();
         if snapshot.is_some() {
-            if context_refresh_now >= next_match_context_refresh {
+            if confirmed && context_refresh_now >= next_match_context_refresh {
                 let queued = state.request_discord_presence_context();
                 state
                     .record_flight(
@@ -1211,13 +1222,26 @@ fn guild_match_join_url(context: &DiscordPresenceMatchContext) -> Option<String>
     Some(url.to_string())
 }
 
+fn retained_presence<T: Clone>(
+    observation: Result<Option<T>, ()>,
+    last: Option<&(Instant, T)>,
+    now: Instant,
+) -> Option<T> {
+    match observation {
+        Ok(snapshot) => snapshot,
+        Err(()) => last
+            .filter(|(seen, _)| now.saturating_duration_since(*seen) <= PRESENCE_FAILURE_GRACE)
+            .map(|(_, snapshot)| snapshot.clone()),
+    }
+}
+
 async fn detect_presence(
     state: &AppState,
     config: &Config,
     champion_summary: &mut Option<Value>,
     request_party: &PresenceParty,
     match_join_url: Option<String>,
-) -> Option<PresenceSnapshot> {
+) -> Result<Option<PresenceSnapshot>, ()> {
     let lockfile = match lockfile_path_nonblocking(config).await {
         Ok(path) => path,
         Err(error) => {
@@ -1285,14 +1309,14 @@ async fn detect_presence(
                                         None
                                     }
                                 };
-                                return Some(in_progress_snapshot(
+                                return Ok(Some(in_progress_snapshot(
                                     &live_game,
                                     gameflow_session.as_ref(),
                                     champion_summary.as_ref(),
                                     request_party,
                                     match_join_url.clone(),
                                     opgg_url,
-                                ));
+                                )));
                             }
                             Err(error) => {
                                 state
@@ -1341,13 +1365,13 @@ async fn detect_presence(
                             None
                         }
                     };
-                    return phase_snapshot(
+                    return Ok(phase_snapshot(
                         &phase,
                         Some(party),
                         Some(request_only_secret(&request_party.id)),
                         match_join_url.clone(),
                         opgg_url,
-                    );
+                    ));
                 }
                 Err(error) => {
                     state
@@ -1368,14 +1392,14 @@ async fn detect_presence(
     }
 
     match LcuClient::live_game_request(LIVE_GAME_ENDPOINT).await {
-        Ok(live_game) => Some(in_progress_snapshot(
+        Ok(live_game) => Ok(Some(in_progress_snapshot(
             &live_game,
             None,
             champion_summary.as_ref(),
             request_party,
             match_join_url.clone(),
             None,
-        )),
+        ))),
         Err(error) => {
             state
                 .report_diagnostic(
@@ -1384,7 +1408,7 @@ async fn detect_presence(
                     error.to_string(),
                 )
                 .await;
-            None
+            Err(())
         }
     }
 }
@@ -1710,6 +1734,36 @@ mod tests {
         request_only_secret, PresenceParty, YUMMI_ICON_URL,
     };
     use serde_json::json;
+
+    #[test]
+    fn presence_failure_grace_does_not_mask_confirmed_idle() {
+        let now = std::time::Instant::now();
+        let previous = (now, "in-game");
+        assert_eq!(
+            super::retained_presence(
+                Err(()),
+                Some(&previous),
+                now + std::time::Duration::from_secs(8)
+            ),
+            Some("in-game")
+        );
+        assert_eq!(
+            super::retained_presence(
+                Err(()),
+                Some(&previous),
+                now + std::time::Duration::from_secs(21)
+            ),
+            None
+        );
+        assert_eq!(
+            super::retained_presence(Ok(None), Some(&previous), now),
+            None
+        );
+        assert_eq!(
+            super::retained_presence(Ok(Some("lobby")), Some(&previous), now),
+            Some("lobby")
+        );
+    }
 
     #[test]
     fn maps_known_gameflow_phases() {
