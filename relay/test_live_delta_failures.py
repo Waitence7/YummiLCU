@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -118,9 +119,13 @@ class LiveDeltaFailureSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_count_type(websocket, "live_delta_resend"), 0)
         self.assertEqual(_count_type(websocket, "event_ack"), 0)
 
-        # Durable replay tick fires after the API recovers: replay the full base and
-        # every pending delta in original order.
+        # An immediate repeat is suppressed. After the scheduled backoff,
+        # replay the full base and every pending delta in original order.
+        with patch("relay.app._deliver_guild_match_live", new=AsyncMock()) as early:
+            await _handle_agent_message(websocket, manager, json.dumps(full))
+        early.assert_not_awaited()
         with (
+            patch("relay.durable_failures.time.time", return_value=time.time() + 120),
             patch("relay.app._deliver_guild_match_live", new=AsyncMock(return_value=(True, True))),
             patch("relay.app._forward_tournament_broadcast_lcu", new=AsyncMock(return_value=True)),
         ):
@@ -177,6 +182,7 @@ class LiveDeltaFailureSimulationTests(unittest.IsolatedAsyncioTestCase):
         # and returns success; Relay can then advance seq and ACK it.
         manager2, websocket2 = await _bound(r)
         with (
+            patch("relay.durable_failures.time.time", return_value=time.time() + 120),
             patch("relay.app._deliver_guild_match_live", new=AsyncMock(return_value=(True, True))),
             patch("relay.app._forward_tournament_broadcast_lcu", new=AsyncMock(return_value=True)),
         ):

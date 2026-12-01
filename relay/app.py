@@ -44,6 +44,7 @@ from relay.connections import (
     log_champ_select_receipt,
 )
 from relay.http_diagnostics import upstream_error_detail
+from relay.durable_failures import (IngestFailure, ack_alert, alert_worker, already_quarantined, finish_failure, retry_ready, clear_retry, defer_retry, retry_after_seconds)
 from relay.lcu_linked import (
     is_lcu_linked,
     lcu_agent_version_map,
@@ -58,7 +59,7 @@ from relay.lcu_audit import (
     agent_state_map,
     append_agent_history,
     observe_agent_event,
-    remember_agent_state,
+    remember_agent_state, start_audit_batching, stop_audit_batching, should_record_diagnostic,
 )
 from relay.logging_safety import redact_log_text
 
@@ -908,14 +909,19 @@ async def _lifespan(app: FastAPI):
         logger.info("Redis 연결 OK")
     except Exception as e:
         logger.error("Redis 연결 실패: %s", e)
+    audit_task = start_audit_batching(app.state.redis)
+    ingest_alert_task = asyncio.create_task(
+        alert_worker(app.state.redis, app.state.connections), name="relay-ingest-alert-outbox"
+    )
     yield
     app.state.oneoff_rofl_backfill_task.cancel()
     await asyncio.gather(app.state.oneoff_rofl_backfill_task, return_exceptions=True)
-    workers = list(app.state.tournament_broadcast_workers)
+    workers = [*app.state.tournament_broadcast_workers, ingest_alert_task, audit_task]
     for worker in workers:
         worker.cancel()
     if workers:
         await asyncio.gather(*workers, return_exceptions=True)
+    await stop_audit_batching(app.state.redis)
     await app.state.http.close()
     await app.state.redis.aclose()
 
@@ -2614,12 +2620,12 @@ async def _deliver_guild_match_live(
     event_id: str | None = None,
     *,
     canonical_out: dict[str, Any] | None = None,
-) -> tuple[bool, bool]:
+) -> tuple[bool | IngestFailure, bool]:
     """Return (handled, matched). A valid 2xx unmatched response is terminal/handled."""
     api_base = config.tournament_api_base_url()
     token = config.tournament_bot_internal_token()
     if not token:
-        return False, False
+        return IngestFailure(None, "internal API token not configured"), False
     url = f"{api_base}/api/bot/guild-match/lcu-live-ingest"
     headers = {
         "content-type": "application/json",
@@ -2630,14 +2636,15 @@ async def _deliver_guild_match_live(
         async with http.post(
             url, headers=headers, json={"rawData": payload, "eventId": event_id}
         ) as res:
-            if res.status >= 400:
+            if not 200 <= res.status < 300:
+                detail = await upstream_error_detail(res)
                 logger.warning(
                     "내전 라이브 LCU ingest 실패 discord_id=%s status=%s detail=%s",
                     discord_id,
                     res.status,
-                    await upstream_error_detail(res),
+                    detail,
                 )
-                return False, False
+                return IngestFailure(res.status, detail, retry_after_seconds(getattr(res, "headers", None))), False
             try:
                 outcome = await res.json(content_type=None)
             except Exception as exc:
@@ -2653,7 +2660,7 @@ async def _deliver_guild_match_live(
                     "내전 라이브 LCU ingest 응답 형식 오류 discord_id=%s",
                     discord_id,
                 )
-                return False, False
+                return IngestFailure(None, "invalid live ingest response"), False
             if not _guild_match_live_ingest_matched(outcome):
                 logger.warning(
                     "내전 라이브 LCU ingest 미매칭 terminal discord_id=%s reason=%s",
@@ -2687,9 +2694,9 @@ async def _deliver_guild_match_live(
                 outcome.get("promotedFromLive") is True,
             )
             return True, True
-    except Exception:
-        logger.exception("내전 라이브 LCU ingest 요청 실패 discord_id=%s", discord_id)
-        return False, False
+    except Exception as exc:
+        logger.warning("내전 라이브 LCU ingest 요청 실패 discord_id=%s", discord_id)
+        return IngestFailure(None, f"transport failure: {type(exc).__name__}"), False
 
 
 async def _forward_guild_match_live(
@@ -2708,7 +2715,7 @@ async def _forward_match_eog(
     discord_id: int,
     payload: dict[str, Any],
     event_id: str | None = None,
-) -> bool:
+) -> bool | IngestFailure:
     api_base = config.tournament_api_base_url()
     token = config.tournament_bot_internal_token()
     if not token:
@@ -2717,7 +2724,7 @@ async def _forward_match_eog(
             discord_id,
             _eog_log_json(payload, event_id),
         )
-        return False
+        return IngestFailure(None, "internal API token not configured")
 
     url = f"{api_base}/api/bot/lcu/matches/eog-ingest"
     headers = {
@@ -2728,28 +2735,29 @@ async def _forward_match_eog(
     body = {"rawData": payload, "eventId": event_id}
     try:
         async with http.post(url, headers=headers, json=body) as res:
-            if res.status >= 400:
+            if not 200 <= res.status < 300:
+                detail = await upstream_error_detail(res)
                 logger.warning(
                     "LCU 종료 매치 저장 실패 discord_id=%s status=%s detail=%s context=%s",
                     discord_id,
                     res.status,
-                    await upstream_error_detail(res),
+                    detail,
                     _eog_log_json(payload, event_id),
                 )
-                return False
+                return IngestFailure(res.status, detail, retry_after_seconds(getattr(res, "headers", None)))
             logger.info(
                 "LCU 종료 매치 저장 OK discord_id=%s context=%s",
                 discord_id,
                 _eog_log_json(payload, event_id),
             )
             return True
-    except Exception:
-        logger.exception(
+    except Exception as exc:
+        logger.warning(
             "LCU 종료 매치 저장 요청 실패 discord_id=%s context=%s",
             discord_id,
             _eog_log_json(payload, event_id),
         )
-        return False
+        return IngestFailure(None, f"transport failure: {type(exc).__name__}")
 
 
 
@@ -2758,7 +2766,7 @@ async def _forward_match_rofl(
     discord_id: int,
     payload: dict[str, Any],
     event_id: str | None = None,
-) -> bool:
+) -> bool | IngestFailure:
     api_base = config.tournament_api_base_url()
     token = config.tournament_bot_internal_token()
     if not token:
@@ -2767,7 +2775,7 @@ async def _forward_match_rofl(
             discord_id,
             event_id,
         )
-        return False
+        return IngestFailure(None, "internal API token not configured")
 
     url = f"{api_base}/api/bot/lcu/replays/ingest"
     headers = {
@@ -2778,18 +2786,27 @@ async def _forward_match_rofl(
     body = {"rawData": payload, "eventId": event_id}
     try:
         async with http.post(url, headers=headers, json=body) as res:
-            if res.status >= 400:
+            if not 200 <= res.status < 300:
+                detail = await upstream_error_detail(res)
                 logger.warning(
                     "ROFL 저장 실패 discord_id=%s status=%s detail=%s game_id=%s kind=%s event_id=%s participants=%s",
                     discord_id,
                     res.status,
-                    await upstream_error_detail(res),
+                    detail,
                     payload.get("gameId"),
                     payload.get("kind"),
                     event_id,
                     len(payload.get("participants")) if isinstance(payload.get("participants"), list) else None,
                 )
-                return False
+                # During rolling deployment the legacy API rejects real non-10-player
+                # rosters. Preserve and retry these until the generic archive route
+                # is upgraded, instead of permanently quarantining valid evidence.
+                roster = payload.get("participants") if payload.get("kind") == "summary" else payload.get("players")
+                legacy_roster = (res.status == 400 and
+                    ("summary requires exactly 10 participants" in detail or "movement requires exactly 10 players" in detail)
+                    and isinstance(roster, list) and 1 <= len(roster) <= 32
+                    and all(isinstance(row, dict) for row in roster))
+                return IngestFailure(res.status, detail, retry_after_seconds(getattr(res, "headers", None)), legacy_roster)
             logger.info(
                 "ROFL 저장 OK discord_id=%s game_id=%s kind=%s part=%s event_id=%s",
                 discord_id,
@@ -2799,15 +2816,15 @@ async def _forward_match_rofl(
                 event_id,
             )
             return True
-    except Exception:
-        logger.exception(
+    except Exception as exc:
+        logger.warning(
             "ROFL 저장 요청 실패 discord_id=%s game_id=%s kind=%s event_id=%s",
             discord_id,
             payload.get("gameId"),
             payload.get("kind"),
             event_id,
         )
-        return False
+        return IngestFailure(None, f"transport failure: {type(exc).__name__}")
 
 def _agent_hello_info(data: dict[str, Any]) -> dict[str, Any]:
     """Legacy hello와 capability handshake를 안전한 세션 metadata로 정규화한다."""
@@ -3435,6 +3452,8 @@ async def _remember_agent_diagnostic(
     report: dict[str, Any],
 ) -> None:
     key = _agent_diagnostics_redis_key(discord_id)
+    if not should_record_diagnostic(discord_id, report):
+        return
     encoded = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
     await append_archive_record(discord_id, "diagnostic", report, occurred_at_ms=report.get("occurred_at_ms"))
     if not hasattr(r, "lpush"):
@@ -3862,13 +3881,7 @@ async def _handle_agent_message(
             build_id=chunk["build_id"],
             git_commit=chunk["git_commit"],
         )
-        # Raw content is retained in relay:agent_logs. Per-chunk permanent
-        # lifecycle events doubled the write amplification and grew without
-        # bounds. Keep a compact event counter/timestamp instead.
-        await observe_agent_event(
-            r, discord_id, "log_chunk", occurred_at_ms=chunk["occurred_at_ms"],
-            message_bytes=len(chunk["content"].encode("utf-8")),
-        )
+        # agent_log_chunk is already counted at the common wire ingress.
         logger.info(
             "Agent log chunk discord_id=%s source=%s batch_id=%s chunk=%s/%s version=%s build=%s commit=%s bytes=%s",
             discord_id,
@@ -4009,6 +4022,11 @@ async def _handle_agent_message(
             logger.warning("guild_match_eog 무시: discord_id=%s payload=%s", discord_id, type(payload))
             return
         event_id = _relay_event_id(data)
+        if await already_quarantined(websocket.app.state.redis, conn, discord_id, "guild_match_eog", event_id):
+            await _ack_agent_event(websocket, event_id)
+            return
+        if not await retry_ready(websocket.app.state.redis, discord_id, "guild_match_eog", event_id):
+            return
         eog_at_ms = int(time.time() * 1000)
         participants = payload.get("participants")
         await remember_agent_state(
@@ -4043,6 +4061,7 @@ async def _handle_agent_message(
             conn.cancel_pending_bot_eog(event_id)
         web_persisted = await _forward_guild_match_eog(http, discord_id, payload, event_id)
         if web_persisted:
+            await clear_retry(websocket.app.state.redis, discord_id, "guild_match_eog", event_id)
             if event_id is not None:
                 conn.cancel_pending_bot_eog(event_id)
             await _ack_agent_event(websocket, event_id)
@@ -4065,6 +4084,7 @@ async def _handle_agent_message(
                 conn.cancel_pending_bot_eog(event_id)
                 logger.warning("Bot EOG persistence ACK timeout event_id=%s", event_id)
         if bot_persisted:
+            await clear_retry(websocket.app.state.redis, discord_id, "guild_match_eog", event_id)
             await _ack_agent_event(websocket, event_id)
             logger.info(
                 "guild_match_eog ACK bot-persisted discord_id=%s context=%s",
@@ -4077,6 +4097,7 @@ async def _handle_agent_message(
         # 이전에는 ACK를 영구 보류해 Agent가 같은 event를 30초마다 무한 재전송했다.
         archived = await _forward_match_eog(http, discord_id, payload, event_id)
         if archived:
+            await clear_retry(websocket.app.state.redis, discord_id, "guild_match_eog", event_id)
             if event_id is not None:
                 conn.cancel_pending_bot_eog(event_id)
             await _ack_agent_event(websocket, event_id)
@@ -4086,7 +4107,13 @@ async def _handle_agent_message(
                 bot_forwarded,
                 _eog_log_json(payload, event_id),
             )
+        elif await finish_failure(websocket.app.state.redis, conn, discord_id,
+                                  "guild_match_eog", event_id, payload, archived):
+            await clear_retry(websocket.app.state.redis, discord_id, "guild_match_eog", event_id)
+            await _ack_agent_event(websocket, event_id)
+            logger.warning("guild_match_eog ACK quarantined event_id=%s", event_id)
         else:
+            await defer_retry(websocket.app.state.redis, discord_id, "guild_match_eog", event_id, archived)
             logger.warning(
                 "guild_match_eog ACK 보류 discord_id=%s bot_forwarded=%s web_persisted=%s archive_persisted=%s context=%s",
                 discord_id,
@@ -4104,6 +4131,11 @@ async def _handle_agent_message(
             logger.warning("match_eog 무시: discord_id=%s payload=%s", discord_id, type(payload))
             return
         event_id = _relay_event_id(data)
+        if await already_quarantined(websocket.app.state.redis, conn, discord_id, "match_eog", event_id):
+            await _ack_agent_event(websocket, event_id)
+            return
+        if not await retry_ready(websocket.app.state.redis, discord_id, "match_eog", event_id):
+            return
         eog_at_ms = int(time.time() * 1000)
         participants = payload.get("participants")
         await remember_agent_state(
@@ -4134,13 +4166,20 @@ async def _handle_agent_message(
         http: aiohttp.ClientSession = websocket.app.state.http
         forwarded = await _forward_match_eog(http, discord_id, payload, event_id)
         if forwarded:
+            await clear_retry(websocket.app.state.redis, discord_id, "match_eog", event_id)
             await _ack_agent_event(websocket, event_id)
             logger.info(
                 "match_eog ACK archive-persisted discord_id=%s context=%s",
                 discord_id,
                 _eog_log_json(payload, event_id),
             )
+        elif await finish_failure(websocket.app.state.redis, conn, discord_id,
+                                  "match_eog", event_id, payload, forwarded):
+            await clear_retry(websocket.app.state.redis, discord_id, "match_eog", event_id)
+            await _ack_agent_event(websocket, event_id)
+            logger.warning("match_eog ACK quarantined event_id=%s", event_id)
         else:
+            await defer_retry(websocket.app.state.redis, discord_id, "match_eog", event_id, forwarded)
             logger.warning(
                 "match_eog ACK 보류 discord_id=%s context=%s",
                 discord_id,
@@ -4155,6 +4194,11 @@ async def _handle_agent_message(
             logger.warning("match_rofl 무시: discord_id=%s payload=%s", discord_id, type(payload))
             return
         event_id = _relay_event_id(data)
+        if await already_quarantined(websocket.app.state.redis, conn, discord_id, "match_rofl", event_id):
+            await _ack_agent_event(websocket, event_id)
+            return
+        if not await retry_ready(websocket.app.state.redis, discord_id, "match_rofl", event_id):
+            return
         rofl_at_ms = int(time.time() * 1000)
         participants = payload.get("participants")
         await remember_agent_state(
@@ -4183,8 +4227,15 @@ async def _handle_agent_message(
         http: aiohttp.ClientSession = websocket.app.state.http
         persisted = await _forward_match_rofl(http, discord_id, payload, event_id)
         if persisted:
+            await clear_retry(websocket.app.state.redis, discord_id, "match_rofl", event_id)
             await _ack_agent_event(websocket, event_id)
+        elif await finish_failure(websocket.app.state.redis, conn, discord_id,
+                                  "match_rofl", event_id, payload, persisted):
+            await clear_retry(websocket.app.state.redis, discord_id, "match_rofl", event_id)
+            await _ack_agent_event(websocket, event_id)
+            logger.warning("match_rofl ACK quarantined event_id=%s", event_id)
         else:
+            await defer_retry(websocket.app.state.redis, discord_id, "match_rofl", event_id, persisted)
             logger.warning(
                 "match_rofl ACK 보류 discord_id=%s game_id=%s kind=%s event_id=%s",
                 discord_id,
@@ -4572,6 +4623,13 @@ async def _handle_agent_message(
             return
         event_id = _relay_event_id(data)
         r: redis.Redis = websocket.app.state.redis
+        if await already_quarantined(r, conn, discord_id, "live_game_update", event_id):
+            stream_id = payload.get("stream_id")
+            if payload.get("format") == "live-delta-v1" and isinstance(stream_id, str):
+                await websocket.send_json({"type": "live_delta_resync", "stream_id": stream_id})
+            else:
+                await _ack_agent_event(websocket, event_id)
+            return
 
         try:
             prepared = await _prepare_live_game_frame(r, discord_id, payload)
@@ -4583,10 +4641,12 @@ async def _handle_agent_message(
                 stream_id,
                 error,
             )
-            if isinstance(stream_id, str):
-                await websocket.send_json(
-                    {"type": "live_delta_resync", "stream_id": stream_id}
-                )
+            saved = await finish_failure(r, conn, discord_id, "live_game_update", event_id,
+                                         payload, IngestFailure(422, str(error)))
+            if saved and isinstance(stream_id, str):
+                await websocket.send_json({"type": "live_delta_resync", "stream_id": stream_id})
+            elif saved:
+                await _ack_agent_event(websocket, event_id)
             return
 
         status = prepared["status"]
@@ -4638,6 +4698,8 @@ async def _handle_agent_message(
         if not isinstance(full_state, dict):
             return
 
+        if not await retry_ready(r, discord_id, "live_game_update", event_id):
+            return
         canonical: dict[str, Any] = {}
         handled, matched = await _deliver_guild_match_live(
             websocket.app.state.http,
@@ -4647,11 +4709,20 @@ async def _handle_agent_message(
             canonical_out=canonical,
         )
         if not handled:
+            quarantined = await finish_failure(r, conn, discord_id, "live_game_update", event_id,
+                                               {"frame": payload, "state": full_state}, handled)
+            if quarantined:
+                if prepared.get("legacy") is True:
+                    await _ack_agent_event(websocket, event_id)
+                else:
+                    await websocket.send_json({"type": "live_delta_resync", "stream_id": prepared["stream_id"]})
+                return
+            wait_seconds = await defer_retry(r, discord_id, "live_game_update", event_id, handled)
             if prepared.get("legacy") is not True:
                 await r.set(
                     _live_delta_api_block_key(discord_id, prepared["stream_id"]),
                     str(prepared["seq"]),
-                    ex=LIVE_DELTA_API_BLOCK_TTL_SEC,
+                    ex=max(LIVE_DELTA_API_BLOCK_TTL_SEC, wait_seconds),
                 )
             logger.warning(
                 "live delta ACK 보류 discord_id=%s stream=%s seq=%s 사유=API 미처리",
@@ -4661,6 +4732,7 @@ async def _handle_agent_message(
             )
             return
 
+        await clear_retry(r, discord_id, "live_game_update", event_id)
         if prepared.get("legacy") is not True:
             await _commit_live_delta_state(
                 r,
@@ -4904,6 +4976,7 @@ async def ws_agent(
             )
 
     connected_at = time.monotonic()
+    last_session_ttl_refresh = 0.0
     last_message_at = connected_at
     last_non_ping_at = connected_at
     last_ping_at: float | None = None
@@ -5022,8 +5095,9 @@ async def ws_agent(
                 last_ping_at = now
                 last_message_type = "ping"
                 sid = conn.ws_session_id(websocket)
-                if sid:
+                if sid and (not last_session_ttl_refresh or now - last_session_ttl_refresh >= min(60, max(1, config.relay_session_ttl_sec() / 4))):
                     await _refresh_session_ttl(r, sid)
+                    last_session_ttl_refresh = now
                 pong_started = time.monotonic()
                 try:
                     await asyncio.wait_for(
@@ -5174,6 +5248,12 @@ async def _handle_bot_message(conn: ConnectionManager, r: redis.Redis, msg: str)
 
     msg_type = data.get("type")
     if not isinstance(msg_type, str):
+        return
+    if msg_type == "relay_ingest_failure_delivered":
+        try:
+            await ack_alert(r, data.get("alert_id"))
+        except Exception:
+            logger.warning("relay ingest alert delivery acknowledgement failed", exc_info=True)
         return
     if msg_type == "guild_match_eog_persisted":
         event_id = _relay_event_id(data)
@@ -5699,9 +5779,6 @@ async def internal_command(
     result_at_ms = int(time.time() * 1000)
     result_ok = bool(result.get("ok")) if isinstance(result, dict) else False
     result_message = str(result.get("message") or "")[:256] if isinstance(result, dict) else ""
-    await observe_agent_event(
-        r, body.discord_id, "command_result", occurred_at_ms=result_at_ms
-    )
     await append_agent_history(
         r, body.discord_id, "command_result", occurred_at_ms=result_at_ms,
         request_id=req_id, action=body.action, ok=result_ok, message=result_message,

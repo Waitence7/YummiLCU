@@ -13,7 +13,7 @@ use discord_presence::{
 };
 use serde_json::Value;
 use tauri::AppHandle;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{sync::{mpsc, watch}, time::sleep};
 use uuid::Uuid;
 
 use crate::{
@@ -336,26 +336,209 @@ async fn set_activity_with_startup_retry(
     Err("Discord IPC 연결 준비 시간 초과".to_string())
 }
 
+struct PresenceIpc {
+    snapshots: watch::Sender<Option<PresenceSnapshot>>,
+    close_requests: mpsc::Sender<u64>,
+}
+
+impl PresenceIpc {
+    fn update(&self, snapshot: Option<PresenceSnapshot>) {
+        self.snapshots.send_if_modified(|previous| {
+            let changed = match (previous.as_ref(), snapshot.as_ref()) {
+                (Some(a), Some(b)) => !a.same_activity(b),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed { *previous = snapshot; }
+            changed
+        });
+    }
+}
+
+fn queue_close_join_request(ipc: &PresenceIpc, user_id: u64) -> Result<(), String> {
+    ipc.close_requests.try_send(user_id).map_err(|error| format!("Discord IPC close queue: {error}"))
+}
+
+fn snapshot_retry_pending(error: &Option<String>, retry_at: Instant) -> bool {
+    error.is_some() && retry_at > Instant::now()
+}
+
+async fn run_presence_ipc_worker(
+    app: AppHandle,
+    state: Arc<AppState>,
+    mut session: PresenceSession,
+    mut snapshots: watch::Receiver<Option<PresenceSnapshot>>,
+    mut close_requests: mpsc::Receiver<u64>,
+) {
+    let mut shutdown = state.shutdown_receiver();
+    let mut last_snapshot: Option<PresenceSnapshot> = None;
+    let mut retry_at = Instant::now();
+    let mut last_presence_error: Option<String> = None;
+    let mut delayed_phase_republish_at: Option<Instant> = None;
+    let mut delayed_phase_key: Option<String> = None;
+    let mut last_slow_report: Option<Instant> = None;
+    loop {
+        if *shutdown.borrow() { break; }
+        let snapshot = snapshots.borrow_and_update().clone();
+        let phase_changed = match (&last_snapshot, &snapshot) {
+            (Some(previous), Some(current)) => previous.phase_key != current.phase_key,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let changed = match (&last_snapshot, &snapshot) {
+            (Some(previous), Some(current)) => !previous.same_activity(current),
+            (None, None) => false,
+            _ => true,
+        };
+        let now = Instant::now();
+        let should_retry = snapshot.is_some() && (!session.is_connected() || last_presence_error.is_some()) && now >= retry_at;
+        if snapshot.as_ref().is_none_or(|current| delayed_phase_key.as_deref() != Some(current.phase_key.as_str())) {
+            delayed_phase_republish_at = None;
+            delayed_phase_key = None;
+        }
+        // Discord does not expose activity priority. As a best-effort nudge, resend
+        // Yummi shortly after League changes phase, once the first publish succeeded.
+        let delayed_republish_due = session.is_connected()
+            && delayed_phase_republish_at.is_some_and(|at| now >= at)
+            && snapshot.as_ref().is_some_and(|current| {
+                delayed_phase_key.as_deref() == Some(current.phase_key.as_str())
+            });
+
+        if (snapshot.is_none() && (changed || last_presence_error.is_some()))
+            || (now >= retry_at && (changed || should_retry || delayed_republish_due)) {
+            match snapshot.as_ref() {
+                Some(current) => {
+                    let presence_started = Instant::now();
+                    let presence_result =
+                        set_activity_with_startup_retry(&mut session, current).await;
+                    let presence_elapsed = presence_started.elapsed();
+                    if presence_elapsed >= SLOW_PRESENCE_SET_ACTIVITY && last_slow_report.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60)) {
+                        last_slow_report = Some(Instant::now());
+                        state
+                            .report_diagnostic(
+                                "lifecycle",
+                                "discord_presence_set_activity_slow",
+                                format!(
+                                    "phase={} elapsed_ms={} threshold_ms={}",
+                                    current.phase_key,
+                                    presence_elapsed.as_millis(),
+                                    SLOW_PRESENCE_SET_ACTIVITY.as_millis()
+                                ),
+                            )
+                            .await;
+                    }
+                    match presence_result {
+                        Ok(()) => {
+                            retry_at = Instant::now();
+                            if delayed_republish_due {
+                                state
+                                    .record_flight(
+                                        "discord_presence",
+                                        format!("phase_republish_sent phase={}", current.phase_key),
+                                    )
+                                    .await;
+                                delayed_phase_republish_at = None;
+                                delayed_phase_key = None;
+                            } else if phase_changed {
+                                delayed_phase_republish_at =
+                                    Some(Instant::now() + PHASE_REPUBLISH_DELAY);
+                                delayed_phase_key = Some(current.phase_key.clone());
+                                state
+                                    .record_flight(
+                                        "discord_presence",
+                                        format!(
+                                            "phase_republish_scheduled phase={} delay_ms={}",
+                                            current.phase_key,
+                                            PHASE_REPUBLISH_DELAY.as_millis()
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            if last_presence_error.take().is_some() {
+                                state
+                                    .record_flight("discord_presence", "connection_recovered")
+                                    .await;
+                                state.log(&app, "Discord Rich Presence 연결 복구").await;
+                            }
+                        }
+                        Err(error) => {
+                            retry_at = Instant::now() + DISCORD_RETRY_INTERVAL;
+                            delayed_phase_republish_at = None;
+                            if last_presence_error.as_deref() != Some(error.as_str()) {
+                                state
+                                    .record_flight(
+                                        "discord_presence_error",
+                                        format!("set_activity_failed: {error}"),
+                                    )
+                                    .await;
+                                state
+                                    .log(&app, format!("Discord Rich Presence 오류: {error}"))
+                                    .await;
+                                last_presence_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    run_presence_blocking(|| session.clear());
+                    last_presence_error = None;
+                    delayed_phase_republish_at = None;
+                    delayed_phase_key = None;
+                }
+            }
+            if last_presence_error.is_none() || snapshot.is_none() {
+                last_snapshot = snapshot;
+            }
+        }
+
+        let next_wait = if snapshot_retry_pending(&last_presence_error, retry_at) {
+            retry_at.saturating_duration_since(Instant::now()).min(PRESENCE_POLL_INTERVAL)
+        } else if session.is_connected() {
+            delayed_phase_republish_at
+                .map(|at| {
+                    at.saturating_duration_since(Instant::now())
+                        .min(PRESENCE_POLL_INTERVAL)
+                })
+                .unwrap_or(PRESENCE_POLL_INTERVAL)
+        } else {
+            PRESENCE_POLL_INTERVAL
+        };
+
+
+        tokio::select! {
+            _ = sleep(next_wait) => {}
+            changed = snapshots.changed() => { if changed.is_err() { break; } }
+            Some(user_id) = close_requests.recv() => {
+                if let Err(error) = close_join_request_blocking(&mut session, user_id) {
+                    state.report_diagnostic("lifecycle", "close_join_request_failed", format!("user_id={user_id} error={error}")).await;
+                }
+            }
+            changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } }
+        }
+    }
+    run_presence_blocking(|| session.clear());
+}
+
 pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>) {
     let mut shutdown = state.shutdown_receiver();
     let (join_sender, mut join_receiver) = mpsc::unbounded_channel();
     let (join_request_sender, mut join_request_receiver) = mpsc::unbounded_channel();
     let mut join_resolution_receiver = state.discord_join_resolution_receiver();
-    let mut session = PresenceSession::new(join_sender, join_request_sender);
+    let (snapshot_tx, snapshot_rx) = watch::channel(None);
+    let (close_tx, close_rx) = mpsc::channel(128);
+    let mut session = PresenceIpc { snapshots: snapshot_tx, close_requests: close_tx };
+    let ipc_worker = tokio::spawn(run_presence_ipc_worker(
+        app.clone(), state.clone(), PresenceSession::new(join_sender, join_request_sender), snapshot_rx, close_rx,
+    ));
     let request_party = PresenceParty {
         id: format!("yummi-presence-{}", Uuid::new_v4()),
         // Discord requires party capacity for Ask to Join. This synthetic party
         // stays request-only; real League party membership is handled by the host Agent.
         size: Some((1, 2)),
     };
-    let mut last_snapshot: Option<PresenceSnapshot> = None;
-    let mut retry_at = Instant::now();
-    let mut last_presence_error: Option<String> = None;
     let mut champion_summary: Option<Value> = None;
     let mut pending_join_requests: HashMap<u64, PendingJoinRequest> = HashMap::new();
     let mut next_match_context_refresh = Instant::now();
-    let mut delayed_phase_republish_at: Option<Instant> = None;
-    let mut delayed_phase_key: Option<String> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -443,120 +626,10 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
                 state.set_discord_presence_match(None).await;
             }
         }
-        let phase_changed = match (&last_snapshot, &snapshot) {
-            (Some(previous), Some(current)) => previous.phase_key != current.phase_key,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        let changed = match (&last_snapshot, &snapshot) {
-            (Some(previous), Some(current)) => !previous.same_activity(current),
-            (None, None) => false,
-            _ => true,
-        };
-        let now = Instant::now();
-        let should_retry = snapshot.is_some() && !session.is_connected() && now >= retry_at;
-        // Discord does not expose activity priority. As a best-effort nudge, resend
-        // Yummi shortly after League changes phase, once the first publish succeeded.
-        let delayed_republish_due = session.is_connected()
-            && delayed_phase_republish_at.is_some_and(|at| now >= at)
-            && snapshot.as_ref().is_some_and(|current| {
-                delayed_phase_key.as_deref() == Some(current.phase_key.as_str())
-            });
-
-        if changed || should_retry || delayed_republish_due {
-            match snapshot.as_ref() {
-                Some(current) => {
-                    let presence_started = Instant::now();
-                    let presence_result =
-                        set_activity_with_startup_retry(&mut session, current).await;
-                    let presence_elapsed = presence_started.elapsed();
-                    if presence_elapsed >= SLOW_PRESENCE_SET_ACTIVITY {
-                        state
-                            .report_diagnostic(
-                                "lifecycle",
-                                "discord_presence_set_activity_slow",
-                                format!(
-                                    "phase={} elapsed_ms={} threshold_ms={}",
-                                    current.phase_key,
-                                    presence_elapsed.as_millis(),
-                                    SLOW_PRESENCE_SET_ACTIVITY.as_millis()
-                                ),
-                            )
-                            .await;
-                    }
-                    match presence_result {
-                        Ok(()) => {
-                            if delayed_republish_due {
-                                state
-                                    .record_flight(
-                                        "discord_presence",
-                                        format!("phase_republish_sent phase={}", current.phase_key),
-                                    )
-                                    .await;
-                                delayed_phase_republish_at = None;
-                                delayed_phase_key = None;
-                            } else if phase_changed {
-                                delayed_phase_republish_at =
-                                    Some(Instant::now() + PHASE_REPUBLISH_DELAY);
-                                delayed_phase_key = Some(current.phase_key.clone());
-                                state
-                                    .record_flight(
-                                        "discord_presence",
-                                        format!(
-                                            "phase_republish_scheduled phase={} delay_ms={}",
-                                            current.phase_key,
-                                            PHASE_REPUBLISH_DELAY.as_millis()
-                                        ),
-                                    )
-                                    .await;
-                            }
-                            if last_presence_error.take().is_some() {
-                                state
-                                    .record_flight("discord_presence", "connection_recovered")
-                                    .await;
-                                state.log(&app, "Discord Rich Presence 연결 복구").await;
-                            }
-                        }
-                        Err(error) => {
-                            retry_at = Instant::now() + DISCORD_RETRY_INTERVAL;
-                            if last_presence_error.as_deref() != Some(error.as_str()) {
-                                state
-                                    .record_flight(
-                                        "discord_presence_error",
-                                        format!("set_activity_failed: {error}"),
-                                    )
-                                    .await;
-                                state
-                                    .log(&app, format!("Discord Rich Presence 오류: {error}"))
-                                    .await;
-                                last_presence_error = Some(error);
-                            }
-                        }
-                    }
-                }
-                None => {
-                    run_presence_blocking(|| session.clear());
-                    last_presence_error = None;
-                    delayed_phase_republish_at = None;
-                    delayed_phase_key = None;
-                }
-            }
-            last_snapshot = snapshot;
-        }
-
-        let next_wait = if session.is_connected() {
-            delayed_phase_republish_at
-                .map(|at| {
-                    at.saturating_duration_since(Instant::now())
-                        .min(PRESENCE_POLL_INTERVAL)
-                })
-                .unwrap_or(PRESENCE_POLL_INTERVAL)
-        } else {
-            PRESENCE_POLL_INTERVAL
-        };
+        session.update(snapshot);
 
         tokio::select! {
-            _ = sleep(next_wait) => {}
+            _ = sleep(PRESENCE_POLL_INTERVAL) => {}
             Some(secret) = join_receiver.recv() => {
                 if let Err(error) = handle_join_secret(&state, &secret).await {
                     state
@@ -590,7 +663,9 @@ pub(crate) async fn watch_discord_presence(app: AppHandle, state: Arc<AppState>)
         }
     }
 
-    run_presence_blocking(|| session.clear());
+    drop(session);
+    // Worker owns Discord teardown; avoid blocking the producer on slow IPC.
+    drop(ipc_worker);
 }
 
 async fn handle_join_secret(state: &AppState, secret: &str) -> Result<(), String> {
@@ -697,7 +772,7 @@ async fn retry_pending_join_lookups(
 async fn apply_join_resolution(
     app: &AppHandle,
     state: &AppState,
-    session: &mut PresenceSession,
+    session: &mut PresenceIpc,
     pending: &mut HashMap<u64, PendingJoinRequest>,
     resolution: DiscordJoinResolution,
 ) {
@@ -744,7 +819,7 @@ async fn apply_join_resolution(
     if resolution.status == "nickname_missing" {
         let user_id = resolution.requester_discord_id;
         pending.remove(&user_id);
-        if let Err(error) = close_join_request_blocking(session, user_id) {
+        if let Err(error) = queue_close_join_request(session, user_id) {
             state
                 .report_diagnostic(
                     "discord_presence",
@@ -773,7 +848,7 @@ async fn apply_join_resolution(
 async fn flush_pending_join_requests(
     app: &AppHandle,
     state: &AppState,
-    session: &mut PresenceSession,
+    session: &mut PresenceIpc,
     config: &Config,
     pending: &mut HashMap<u64, PendingJoinRequest>,
 ) -> Result<(), String> {
@@ -787,7 +862,7 @@ async fn flush_pending_join_requests(
 
     for user_id in expired {
         pending.remove(&user_id);
-        if let Err(error) = close_join_request_blocking(session, user_id) {
+        if let Err(error) = queue_close_join_request(session, user_id) {
             state
                 .report_diagnostic(
                     "discord_presence",
@@ -863,7 +938,7 @@ async fn flush_pending_join_requests(
         match client.invite_discord_requester(&riot_id).await {
             Ok(outcome) if outcome.ok => {
                 pending.remove(&user_id);
-                if let Err(error) = close_join_request_blocking(session, user_id) {
+                if let Err(error) = queue_close_join_request(session, user_id) {
                     state
                         .report_diagnostic(
                             "discord_presence",
