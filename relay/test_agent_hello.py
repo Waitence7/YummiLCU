@@ -378,6 +378,20 @@ class PendingAgentHelloTests(unittest.IsolatedAsyncioTestCase):
         await manager.bind_discord("bound", 42)
         self.assertEqual(manager.active_guests(), [{"version": "0.8.0", "release_channel": "beta", "release_label": "0.8.0-beta.12", "lcu_ready": True}])
 
+    async def test_active_guests_deduplicate_devices_and_remove_disconnected_sessions(self) -> None:
+        manager = ConnectionManager()
+        first = _WebSocketStub()
+        second = _WebSocketStub()
+        await manager.attach_session("guest-first", first, "token")
+        await manager.attach_session("guest-second", second, "token")
+        manager.mark_device_verified(first, fingerprint="same-device", device_id="device")
+        manager.mark_device_verified(second, fingerprint="same-device", device_id="device")
+        self.assertEqual(len(manager.active_guests()), 1)
+        await manager.unregister_ws(first)
+        self.assertEqual(len(manager.active_guests()), 1)
+        await manager.unregister_ws(second)
+        self.assertEqual(manager.active_guests(), [])
+
     async def test_oversized_auth_message_is_rejected(self) -> None:
         self.assertIsNone(await _read_ws_auth_payload(_AuthWebSocketStub()))
 
