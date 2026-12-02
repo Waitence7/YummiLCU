@@ -368,6 +368,16 @@ class PendingAgentHelloTests(unittest.IsolatedAsyncioTestCase):
         _agent_error_last_by_discord.clear()
         _agent_error_recent.clear()
 
+    async def test_active_guests_exclude_bound_agents_and_identifiers(self) -> None:
+        manager = ConnectionManager()
+        guest = _WebSocketStub()
+        bound = _WebSocketStub()
+        await manager.attach_session("guest", guest, "token")
+        await manager.attach_session("bound", bound, "token")
+        await manager.set_agent_info_for_ws(guest, {"version": "0.8.0", "release_channel": "beta", "release_label": "0.8.0-beta.12", "lcu_ready": True, "puuid": "private"})
+        await manager.bind_discord("bound", 42)
+        self.assertEqual(manager.active_guests(), [{"version": "0.8.0", "release_channel": "beta", "release_label": "0.8.0-beta.12", "lcu_ready": True}])
+
     async def test_oversized_auth_message_is_rejected(self) -> None:
         self.assertIsNone(await _read_ws_auth_payload(_AuthWebSocketStub()))
 

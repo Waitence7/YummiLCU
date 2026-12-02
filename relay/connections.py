@@ -432,6 +432,22 @@ class ConnectionManager:
             )
             return discord_id
 
+    def active_guests(self) -> list[dict[str, Any]]:
+        """Return only live, unbound Agent metadata; never return identifiers."""
+        rows = []
+        seen = set()
+        for ws in self._active_session_ws.values():
+            wid = id(ws)
+            if wid in self._ws_discord or not self._ws_is_fresh(ws):
+                continue
+            info = self._pending_agent_info_by_ws.get(wid, {})
+            fingerprint = self._ws_device_fingerprint.get(wid) or wid
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            rows.append({key: info.get(key) for key in ("version", "release_label", "release_channel", "lcu_ready")})
+        return rows
+
     def agent_info(self, discord_id: int) -> dict[str, Any] | None:
         row = self._agent_info.get(int(discord_id))
         return dict(row) if row else None

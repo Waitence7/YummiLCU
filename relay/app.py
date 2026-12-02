@@ -6066,11 +6066,29 @@ async def internal_participant_status(
         current_version = str(agent.get("version") or "").strip() if agent else ""
         audit_state = audit_states.get(did, {})
         row["agent_version"] = current_version or versions.get(did) or audit_state.get("agent_version")
+        # Prefer live identity. Historic metadata applies only to the same build.
+        metadata = agent if agent else audit_state
+        version = str(row["agent_version"] or "")
+        label = str(metadata.get("release_label") or "")
+        if agent or (version and (label == version or label.startswith(version + "-"))):
+            for key in ("release_label", "release_channel"):
+                value = metadata.get(key)
+                if isinstance(value, str) and value:
+                    row[key] = value
         row["agent_audit"] = audit_state
         row["last_agent_connected_at_ms"] = last_connected.get(did)
         row.update(conn.connection_quality(did))
         row.update(recent.get(did, {"recent_lcu_data": False, "last_lcu_data_at_ms": None}))
     return JSONResponse({"statuses": {str(k): v for k, v in statuses.items()}})
+
+
+@app.get("/internal/agent-guests")
+async def internal_agent_guests(
+    request: Request,
+    x_relay_internal_secret: str | None = Header(None),
+) -> JSONResponse:
+    await _verify_internal_secret(request, x_relay_internal_secret)
+    return JSONResponse({"guests": request.app.state.connections.active_guests()})
 
 
 @app.get("/internal/online/{discord_id}")
