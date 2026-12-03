@@ -109,6 +109,9 @@ pub(crate) async fn set_auto_record_league_games(
     enabled: bool,
 ) -> Result<(), String> {
     let _guard = state.command_lock.lock().await;
+    if enabled && (!state.runtime_settings().recording_enabled || !state.runtime_settings().auto_recording_enabled) {
+        return Err("자동 녹화 기능이 비활성화되었습니다.".into());
+    }
     let mut config = state.config.read().await.clone();
     if config.auto_record_league_games == enabled {
         return Ok(());

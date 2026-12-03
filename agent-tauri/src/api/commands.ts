@@ -45,6 +45,8 @@ export const getAgentState = () => call<AgentState>("get_agent_state");
 export const loadConfig = () => call<Config>("load_config");
 export const saveConfig = (config: Config) =>
   call<void>("save_config", { config });
+export const dismissLoginReminder = (action: "login" | "later" | "close", neverShowAgain: boolean) =>
+  call<void>("dismiss_login_reminder", { action, neverShowAgain });
 export const startAgent = () => call<void>("start_agent");
 export const stopAgent = () => call<void>("stop_agent");
 export const logout = () => call<void>("logout");
@@ -95,6 +97,7 @@ export const setOverlayControl = (control: 'pin' | 'clickThrough', enabled: bool
   call<OverlayControlsStatus>("set_overlay_control", { control, enabled });
 export const getOverlayInstallStatus = () =>
   call<OverlayInstallStatus>("get_overlay_install_status");
+export const removeDisabledOverlay = () => call<OverlayInstallStatus>("remove_disabled_overlay", { confirmed: true });
 export const installOverlay = () =>
   call<OverlayInstallStatus>("install_overlay");
 export const resetOverlayTutorial = () =>

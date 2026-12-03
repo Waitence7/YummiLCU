@@ -140,3 +140,16 @@ export function TitleBar() {
     </div>
   );
 }
+
+export function ReminderTitleBar({ onClose, disabled }: { onClose: () => void; disabled: boolean }) {
+  return (
+    <div data-tauri-drag-region className="flex h-10 shrink-0 items-center bg-[#2b2b2b] text-slate-100">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5 px-3">
+        <img src={appIcon} alt="" className="pointer-events-none size-5 shrink-0" draggable={false} />
+        <span className="pointer-events-none truncate text-[13px] font-medium">유미지지 데스크톱</span>
+      </div>
+      <button type="button" aria-label="닫기" disabled={disabled} onClick={onClose}
+        className="grid h-full w-11 place-items-center text-slate-300 hover:bg-[#c42b1c] hover:text-white">×</button>
+    </div>
+  );
+}

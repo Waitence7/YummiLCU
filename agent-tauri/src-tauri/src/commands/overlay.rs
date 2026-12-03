@@ -119,6 +119,7 @@ fn launch_windows_game_bar() -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) async fn open_windows_game_bar(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if gamebar_bridge::overlay_safety_disabled() { return Err("오버레이 안전 정지 상태입니다.".into()); }
     state
         .record_flight("overlay", "game_bar_open_requested")
         .await;
@@ -336,6 +337,7 @@ async fn probe_controls(
 // mutex prevents this recovery from racing direct pin controls.
 #[cfg(windows)]
 pub(crate) async fn enforce_clickthrough_from_widget(state: Arc<AppState>) {
+    if gamebar_bridge::overlay_safety_disabled() { return; }
     let _guard = control_apply_lock().lock().await;
     let started = Instant::now();
     let is_on = |probe: &Result<Option<Value>, String>| {
@@ -423,6 +425,7 @@ pub(crate) async fn set_overlay_control(
     if !cfg!(windows) {
         return Err("Game Bar 제어는 Windows에서만 지원됩니다.".into());
     }
+    if gamebar_bridge::overlay_safety_disabled() { return Err("오버레이 안전 정지 상태입니다.".into()); }
     if control != "pin" && control != "clickThrough" {
         return Err("지원하지 않는 Game Bar 제어 항목입니다.".into());
     }
@@ -718,6 +721,7 @@ pub(crate) async fn get_overlay_install_status(
 pub(crate) async fn install_overlay(
     state: State<'_, Arc<AppState>>,
 ) -> Result<OverlayInstallStatus, String> {
+    if gamebar_bridge::overlay_safety_disabled() { return Err("오버레이 안전 정지 상태입니다.".into()); }
     state
         .record_flight("overlay_install", "user_requested")
         .await;
@@ -801,6 +805,10 @@ pub(crate) async fn install_overlay(
 
 #[tauri::command]
 pub(crate) async fn reset_overlay_tutorial(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    if !matches!(state.release_channel().await.as_str(), "beta" | "dev")
+        || !state.runtime_settings().beta_overlay_tutorial_reset_enabled {
+        return Err("튜토리얼 초기화 기능이 비활성화되었습니다.".into());
+    }
     let generation = state.request_gamebar_tutorial_reset();
     state
         .record_flight(
@@ -817,7 +825,7 @@ pub(crate) async fn reset_development_onboarding(
     state: State<'_, Arc<AppState>>,
 ) -> Result<OverlayInstallStatus, String> {
     let channel = state.release_channel().await;
-    if channel != "beta" && channel != "dev" {
+    if (channel != "beta" && channel != "dev") || !state.runtime_settings().beta_overlay_onboarding_reset_enabled {
         return Err("완전 온보딩 초기화는 beta/dev 채널에서만 사용할 수 있습니다.".into());
     }
 
@@ -847,4 +855,15 @@ pub(crate) async fn reset_development_onboarding(
             Err(error)
         }
     }
+}
+
+// Removal is a local, explicit action. Relay can only request a safe stop.
+#[tauri::command]
+pub(crate) async fn remove_disabled_overlay(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>, confirmed: bool) -> Result<OverlayInstallStatus, String> {
+    if window.label() != "main" || !confirmed || !gamebar_bridge::overlay_safety_disabled() {
+        return Err("안전 정지 상태에서 사용자 확인 후 제거할 수 있습니다.".into());
+    }
+    let result = gamebar_bridge::remove_yummi_widget_local().await?;
+    state.record_flight("overlay_safety", format!("user_confirmed_removal installed={}", result.installed)).await;
+    Ok(result)
 }

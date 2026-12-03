@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from relay import auth, config, livekit_sfu
+from relay import auth, config, livekit_sfu, runtime_config, login_reminder_stats
 from relay.audit_archive import append_archive_record
 from relay.actions import ALLOWED_ACTIONS, action_policy, validate_riot_identity_payload, validate_match_friend_presence_payload, validate_web_input_payload
 from relay.connections import (
@@ -135,6 +135,8 @@ _SERVER_CAPABILITIES = frozenset({
     "heartbeat",
     "relay_reconnect",
     "event_ack",
+    "runtime_config_v1",
+    "login_reminder_stats_v1",
     "durable_event_replay",
     "gameflow_events",
     "ready_check_events",
@@ -1364,6 +1366,18 @@ async def auth_callback(
     )
 
 
+async def _runtime_live_allowed(request: Request, discord_id: int, feature: str | None = None) -> bool:
+    try:
+        revision, document = await runtime_config.read(request.app.state.redis)
+        conn = request.app.state.connections
+        channel = (conn.agent_info(discord_id) or {}).get("release_channel")
+        settings = runtime_config.effective(revision, document, channel, discord_id)["settings"]
+        return bool(settings["live_sharing_enabled"] and (feature is None or settings[feature]))
+    except Exception:
+        logger.warning("runtime live policy unavailable", exc_info=True)
+        return False
+
+
 def _live_owner_redis_key(discord_id: int) -> str:
     return LIVE_OWNER_KEY.format(discord_id=int(discord_id))
 
@@ -1654,7 +1668,7 @@ async def get_agent_live_control(
     session_id: str = Query(..., min_length=8, max_length=64),
 ) -> JSONResponse:
     discord_id = await _authenticate_agent_http(request, session_id)
-    state = await _live_owner_state(request.app.state.redis, discord_id)
+    state = await _live_owner_state(request.app.state.redis, discord_id) if await _runtime_live_allowed(request, discord_id) else None
     if not state:
         return JSONResponse({"enabled": False, "profile": "balanced", "fps": 30, "shareUrl": None, "expiresAt": None})
     quality = _live_owner_quality(state)
@@ -1686,6 +1700,8 @@ async def set_agent_live_control(
         await conn.send_command(discord_id, {"type": "live_sfu_control", "enabled": False, "ttl_ms": 1000})
         return JSONResponse({"enabled": False, "profile": quality.name, "fps": quality.fps, "shareUrl": None, "expiresAt": None})
 
+    if not await _runtime_live_allowed(request, discord_id):
+        raise HTTPException(403, "live sharing disabled by runtime config")
     share = await _mint_live_share(request.app.state.http, discord_id, quality.name)
     state = {
         "enabled": True,
@@ -1715,6 +1731,8 @@ async def agent_live_preview(
     session_id: str = Query(..., min_length=8, max_length=64),
 ) -> JSONResponse:
     discord_id = await _authenticate_agent_http(request, session_id)
+    if not await _runtime_live_allowed(request, discord_id, "live_preview_enabled"):
+        raise HTTPException(403, "live preview disabled by runtime config")
     content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     if content_type != "image/jpeg":
         raise HTTPException(415, "image/jpeg required")
@@ -3749,6 +3767,33 @@ async def _handle_agent_message(
     msg_type = data.get("type")
     if not isinstance(msg_type, str):
         return
+    # Anonymous aggregate reminder events never enter account audit/history.
+    if msg_type == "login_reminder_stat":
+        if not conn.device_fingerprint_for_ws(websocket):
+            return
+        event = login_reminder_stats.validated_event(data)
+        if event is not None:
+            try:
+                await login_reminder_stats.record(websocket.app.state.redis, event)
+            except Exception:
+                logger.warning("login reminder stats unavailable", exc_info=True)
+                return
+            await _ack_agent_event(websocket, event[0])
+        return
+    if msg_type == "runtime_config_request":
+        if not conn.device_fingerprint_for_ws(websocket):
+            return
+        info = conn.agent_info_for_ws(websocket) or {}
+        if info.get("capabilities", {}).get("runtime_config_v1") is not True:
+            return
+        try:
+            revision, document = await runtime_config.read(websocket.app.state.redis)
+            response = runtime_config.effective(revision, document, info.get("release_channel"), conn.discord_id_for_ws(websocket))
+        except Exception:
+            logger.warning("runtime config unavailable", exc_info=True)
+            return
+        await websocket.send_json(response)
+        return
     observed_discord_id = conn.discord_id_for_ws(websocket)
     if observed_discord_id is not None:
         await observe_agent_event(
@@ -5578,6 +5623,8 @@ async def internal_livekit_session(
     if not livekit_sfu.configured():
         raise HTTPException(503, "LiveKit SFU not configured")
     conn: ConnectionManager = request.app.state.connections
+    if not await _runtime_live_allowed(request, discord_id, "live_sfu_enabled"):
+        raise HTTPException(403, "live streaming disabled by runtime config")
     live_owner = await _live_owner_state(request.app.state.redis, discord_id)
     if not live_owner:
         raise HTTPException(403, "live is disabled by owner")
@@ -5652,6 +5699,8 @@ async def internal_livekit_lease(
     if not livekit_sfu.configured():
         raise HTTPException(503, "LiveKit SFU not configured")
     conn: ConnectionManager = request.app.state.connections
+    if not await _runtime_live_allowed(request, discord_id, "live_sfu_enabled"):
+        raise HTTPException(403, "live streaming disabled by runtime config")
     live_owner = await _live_owner_state(request.app.state.redis, discord_id)
     if not live_owner:
         raise HTTPException(403, "live is disabled by owner")
@@ -5704,6 +5753,8 @@ async def internal_live_preview(
     await _verify_internal_secret(request, x_relay_internal_secret)
     if discord_id <= 0:
         raise HTTPException(400, "invalid discord_id")
+    if not await _runtime_live_allowed(request, discord_id, "live_preview_enabled"):
+        raise HTTPException(403, "live preview disabled by runtime config")
     if not await _live_owner_state(request.app.state.redis, discord_id):
         raise HTTPException(403, "live is disabled by owner")
     conn: ConnectionManager = request.app.state.connections
@@ -5749,6 +5800,33 @@ async def _verify_internal_secret(
         raise HTTPException(401, "unauthorized")
 
 
+@app.get("/internal/runtime-config")
+async def internal_runtime_config(request: Request, x_relay_internal_secret: str | None = Header(None)):
+    await _verify_internal_secret(request, x_relay_internal_secret)
+    revision, document = await runtime_config.read(request.app.state.redis)
+    return {"revision": revision, "document": document, "defaults": runtime_config.DEFAULTS}
+
+
+@app.put("/internal/runtime-config")
+async def update_internal_runtime_config(request: Request, body: dict[str, Any], x_relay_internal_secret: str | None = Header(None)):
+    await _verify_internal_secret(request, x_relay_internal_secret)
+    try:
+        if set(body) != {"expected_revision", "document"}:
+            raise ValueError("expected_revision and document required")
+        revision = await runtime_config.write(request.app.state.redis, body["expected_revision"], body["document"])
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    if revision < 0:
+        raise HTTPException(409, "revision conflict")
+    return {"revision": revision}
+
+
+@app.get("/internal/login-reminder-stats")
+async def internal_login_reminder_stats(request: Request, days: int = Query(7, ge=1, le=365), x_relay_internal_secret: str | None = Header(None)):
+    await _verify_internal_secret(request, x_relay_internal_secret)
+    return await login_reminder_stats.report(request.app.state.redis, days)
+
+
 @app.post("/internal/command")
 async def internal_command(
     request: Request,
@@ -5776,6 +5854,17 @@ async def internal_command(
     if not conn.is_online(body.discord_id):
         raise HTTPException(404, "agent not connected")
     trust_level = conn.trust_level_for_discord(body.discord_id)
+    # The Relay checks the latest settings on every command, including for
+    # older Agents. A disabled action never reaches the WebSocket.
+    try:
+        revision, document = await runtime_config.read(request.app.state.redis)
+        channel = (conn.agent_info(body.discord_id) or {}).get("release_channel")
+        settings = runtime_config.effective(revision, document, channel)["settings"]
+    except Exception as error:
+        logger.warning("runtime command policy unavailable", exc_info=True)
+        raise HTTPException(503, "runtime command policy unavailable") from error
+    if not runtime_config.action_enabled(settings, body.action):
+        raise HTTPException(403, f"action disabled by runtime config: {body.action}")
     if trust_level == "new_device" and not policy.allow_new_device:
         raise HTTPException(403, "action not allowed for new device")
     if body.action == "add_match_friend":
@@ -6101,9 +6190,17 @@ async def internal_online(
     await _verify_internal_secret(request, x_relay_internal_secret)
     conn: ConnectionManager = request.app.state.connections
     online = conn.is_online(discord_id)
+    try:
+        revision, document = await runtime_config.read(request.app.state.redis)
+        channel = (conn.agent_info(discord_id) or {}).get("release_channel") if online else None
+        settings = runtime_config.effective(revision, document, channel)["settings"]
+        allowed_actions = sorted(action for action in ALLOWED_ACTIONS if runtime_config.action_enabled(settings, action))
+    except Exception:
+        logger.warning("runtime command policy unavailable", exc_info=True)
+        allowed_actions = []
     body: dict[str, Any] = {
         "online": online,
-        "allowed_actions": sorted(ALLOWED_ACTIONS),
+        "allowed_actions": allowed_actions,
         "connection": conn.connection_quality(discord_id),
     }
     if online:

@@ -54,7 +54,7 @@ function fileName(path?: string | null) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected: boolean; lcuConnected: boolean }) {
+export function RecordingTab({ relayConnected, lcuConnected, recordingEnabled = true, autoRecordingAllowed = true, clipEnabled = true, liveEnabled = true }: { relayConnected: boolean; lcuConnected: boolean; recordingEnabled?: boolean; autoRecordingAllowed?: boolean; clipEnabled?: boolean; liveEnabled?: boolean }) {
   const [status, setStatus] = useState<RecordingStatus>(EMPTY);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -173,6 +173,11 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-3">
+      {(!recordingEnabled || !autoRecordingAllowed || !clipEnabled || !liveEnabled) && (
+        <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+          현재 릴리스 설정에서 일부 캡처 기능이 비활성화되어 있습니다. 기존 녹화 파일은 유지됩니다.
+        </p>
+      )}
       <section className={`rounded-xl border p-4 shadow-sm ${liveStatus.enabled ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200 bg-white'}`}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -204,7 +209,7 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
           </select>
           <button
             type="button"
-            disabled={liveBusy || !relayConnected}
+            disabled={liveBusy || !relayConnected || (!liveEnabled && !liveStatus.enabled)}
             onClick={() => void toggleLive()}
             className={`rounded-lg px-3 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40 ${liveStatus.enabled ? 'bg-red-600' : 'bg-emerald-600'}`}
           >
@@ -235,7 +240,7 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
               role="switch"
               aria-label="자동 게임 녹화"
               aria-checked={autoRecordingEnabled === true}
-              disabled={busy || autoRecordingEnabled === null}
+              disabled={busy || autoRecordingEnabled === null || ((!recordingEnabled || !autoRecordingAllowed) && !autoRecordingEnabled)}
               onClick={() => void toggleAutoRecording()}
               className={`rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-50 ${autoRecordingEnabled ? 'bg-violet-700 text-white' : 'border border-violet-300 bg-white text-violet-800'}`}
             >
@@ -260,7 +265,7 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
           <div>
             <h2 className="text-sm font-semibold text-slate-900">일반 녹화</h2>
             <p className="mt-1 text-xs leading-5 text-slate-500">
-              League가 실행 중이면 해당 게임이 있는 모니터를, 아니면 주 모니터를 H.264 MP4로 녹화합니다.
+              League가 실행 중이면 해당 게임이 있는 모니터를, 아니면 주 모니터를 HEVC(H.265) 우선 MP4로 녹화합니다. 지원하지 않으면 H.264로 전환합니다.
               화면에 합성된 유미지지 오버레이도 함께 남기는 용도입니다.
             </p>
           </div>
@@ -282,7 +287,7 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
           {!status.recording ? (
             <button
               type="button"
-              disabled={busy || !status.supported}
+              disabled={busy || !status.supported || !recordingEnabled}
               onClick={() => void run(() => startRecording(recordingSource))}
               className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -302,6 +307,9 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
 
         <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
           저장: <span className="font-medium text-slate-800">{fileName(status.recordingPath)}</span>
+          {status.recordingEncoding && <span className="mt-1 block">
+            {status.recordingEncoding.codec === 'hevc' ? 'H.265' : 'H.264'} · {status.recordingEncoding.width}×{status.recordingEncoding.height} · {status.recordingEncoding.fps}fps · {(status.recordingEncoding.bitrate / 1_000_000).toFixed(1)}Mbps
+          </span>}
         </div>
       </section>
 
@@ -331,7 +339,7 @@ export function RecordingTab({ relayConnected, lcuConnected }: { relayConnected:
           {!status.clipBuffer ? (
             <button
               type="button"
-              disabled={busy || !status.supported}
+              disabled={busy || !status.supported || !recordingEnabled || !clipEnabled}
               onClick={() => void run(() => startClipBuffer(clipSource))}
               className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
             >

@@ -69,7 +69,6 @@ const PRESENCE_CONTEXT_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SESSION_CONFLICT_CLOSE_CODE: u16 = 4009;
 const SESSION_RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 const LCU_WORKER_TICK_INTERVAL: Duration = Duration::from_secs(1);
-const LCU_RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_DURABLE_REPLAY_EVENTS: usize = 4096;
 const MAX_LIVE_PENDING_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -1208,7 +1207,7 @@ impl LcuPollWorker {
                         true
                     }
                     _ = poll_tick.tick() => {
-                        last_lcu_poll.is_none_or(|last| last.elapsed() >= LCU_RECOVERY_POLL_INTERVAL)
+                        last_lcu_poll.is_none_or(|last| last.elapsed() >= Duration::from_secs(state.runtime_settings().lcu_recovery_poll_secs))
                     },
                     Some(()) = trigger_rx.recv() => true,
                 };
@@ -1962,7 +1961,7 @@ async fn run_supervisor(
             .set_connection_state(&app, &state, generation, RelayConnectionState::Reconnecting)
             .await;
         attempt = attempt.saturating_add(1);
-        if !wait_for_retry(&mut stop_rx, backoff_delay(attempt)).await {
+        if !wait_for_retry(&mut stop_rx, backoff_delay(attempt).min(Duration::from_secs(state.runtime_settings().reconnect_max_secs))).await {
             break;
         }
     }
@@ -2404,6 +2403,12 @@ async fn connect_once(
     let mut session_bound = false;
     let mut session_new_device = false;
     let mut last_identity_hello_at: Option<Instant> = None;
+    let mut runtime_config_enabled = false;
+    let mut login_reminder_stats_supported = false;
+    let mut reminder_stats_tick = interval(Duration::from_secs(15));
+    reminder_stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut runtime_config_tick = interval(Duration::from_secs(60));
+    runtime_config_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut durable_replay_enabled = false;
     let mut unexpected_error_reports_enabled = false;
     let mut update_diagnostics_enabled = false;
@@ -2523,6 +2528,10 @@ async fn connect_once(
                                 return Ok(ConnectionEnd::ForceReconnect { reason });
                             }
                             IncomingMessage::EventAck { event_id } => {
+                                if login_reminder_stats_supported {
+                                    let id = event_id.clone();
+                                    let _ = tokio::task::spawn_blocking(move || session::login_reminder_stats::ack(&id)).await;
+                                }
                                 match durable_replay.ack(event_id).await {
                                     Ok(true) => {
                                         state.record_flight("relay_ack", format!("event_id={event_id}")).await;
@@ -2624,7 +2633,69 @@ async fn connect_once(
                                     )
                                     .await;
                             }
+                            IncomingMessage::RuntimeConfig { schema, revision, account_bound, settings } => {
+                                if runtime_config_enabled && (*account_bound == session_bound) {
+                                    let previous = state.runtime_settings();
+                                    let applied = state.runtime_config.write().unwrap_or_else(|e| e.into_inner()).apply(*schema, *revision, settings);
+                                    if !applied {
+                                        state.record_flight("runtime_config", "rejected invalid or stale settings").await;
+                                    } else {
+                                        let current = state.runtime_settings();
+                                        if !current.login_reminder_enabled {
+                                            crate::commands::window::close_login_reminder(app);
+                                        } else if *needs_login && !session_bound && !user_initiated_login {
+                                            crate::commands::window::maybe_show_login_reminder(app, state, session.bound_discord_id.is_some() || session::had_previous_login());
+                                        }
+                                        // Keep the emergency stop across disconnect/restart. An unbound
+                                        // guest reply must never clear a previously applied account stop.
+                                        let was_disabled = crate::gamebar_bridge::overlay_safety_disabled();
+                                        let must_disable = !current.overlay_enabled || (!session_bound && was_disabled);
+                                        if was_disabled != must_disable {
+                                            crate::gamebar_bridge::apply_overlay_safety(must_disable);
+                                            if must_disable {
+                                                let safety_state = Arc::clone(state);
+                                                tokio::spawn(async move {
+                                                    if let Err(error) = crate::gamebar_bridge::stop_yummi_widget_process().await {
+                                                        safety_state.record_flight("overlay_safety", format!("widget_stop_failed: {error}")).await;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        if previous != current || was_disabled != must_disable {
+                                            if !current.recording_enabled || !current.auto_recording_enabled || !current.clip_buffer_enabled {
+                                                let recording_state = Arc::clone(state);
+                                                tokio::spawn(async move {
+                                                    let _guard = recording_state.command_lock.lock().await;
+                                                    let current = recording_state.runtime_settings();
+                                                    let result = tokio::task::spawn_blocking(move || {
+                                                        if !current.recording_enabled {
+                                                            if crate::recording::status().is_ok_and(|s| s.recording) { let _ = crate::recording::stop_recording(); }
+                                                        } else if !current.auto_recording_enabled { let _ = crate::recording::stop_auto_game_recording(); }
+                                                        if !current.recording_enabled || !current.clip_buffer_enabled {
+                                                            if crate::recording::status().is_ok_and(|s| s.clip_buffer) { let _ = crate::recording::stop_clip_buffer(); }
+                                                        }
+                                                    }).await;
+                                                    if let Err(error) = result { recording_state.record_flight("runtime_config", format!("capture_stop_failed: {error}")).await; }
+                                                });
+                                            }
+                                            if !current.live_sharing_enabled || !current.live_preview_enabled { crate::recording::set_live_preview_enabled(false, 0); }
+                                            if !current.live_sharing_enabled || !current.live_sfu_enabled {
+                                                let _ = crate::live_sfu::control(app.clone(), false, 1000, None, None, None, None, None, None, None, None).await;
+                                            }
+                                            if !current.discord_voice_overlay_enabled { state.clear_gamebar_voice_chat(); }
+                                            if !current.discord_presence_context_enabled { state.set_discord_presence_match(None).await; }
+                                            // Do not abort an in-flight ROFL upload/recovery. Stop scheduling new work.
+                                            state.sync_runtime_config_ui(app).await;
+                                            state.record_flight("runtime_config", format!("applied revision={revision}")).await;
+                                        }
+                                    }
+                                }
+                            }
                             IncomingMessage::ServerHello { protocol_version, capabilities } => {
+                                runtime_config_enabled = *protocol_version >= 1
+                                    && capabilities.get("runtime_config_v1") == Some(&true);
+                                login_reminder_stats_supported = *protocol_version >= 1
+                                    && capabilities.get("login_reminder_stats_v1") == Some(&true);
                                 durable_replay_enabled = *protocol_version >= 1
                                     && capabilities.get("event_ack") == Some(&true)
                                     && capabilities.get("durable_event_replay") == Some(&true);
@@ -2714,6 +2785,11 @@ async fn connect_once(
                                     }
                                 }
                                 *needs_login = false;
+                                crate::commands::window::close_login_reminder(app);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    session::remember_successful_login();
+                                    session::login_reminder_stats::succeeded();
+                                }).await;
                                 let is_new_device = trust_level.as_deref() == Some("new_device");
                                 handle_incoming(
                                     app,
@@ -2732,6 +2808,9 @@ async fn connect_once(
                                 }
                                 session_bound = true;
                                 session_new_device = is_new_device;
+                                if runtime_config_enabled {
+                                    send_shared_relay_message(&writer, Message::Text(json!({"type":"runtime_config_request"}).to_string().into()), "계정 런타임 설정 요청 실패").await?;
+                                }
                                 if diagnostic_log_chunks_enabled {
                                     diagnostic_log_initial_sync_pending = true;
                                 }
@@ -2780,7 +2859,7 @@ async fn connect_once(
                                 let game_id = game_id.clone();
                                 // A trusted, authenticated Agent can re-fetch a previous
                                 // game without blocking the WS heartbeat or current LCU poll.
-                                if session_bound && !session_new_device {
+                                if session_bound && !session_new_device && state.runtime_settings().rofl_backfill_enabled {
                                     let backfill_app = app.clone();
                                     let backfill_state = Arc::clone(state);
                                     let backfill_config = config.clone();
@@ -2929,7 +3008,7 @@ async fn connect_once(
                     state.log(app, format!("ACK 대기 durable 이벤트 {replayed}건 재전송: {}", durable_replay.pending_summary())).await;
                 }
             }
-            _ = replay_recovery_tick.tick(), if session_bound && !session_new_device => {
+            _ = replay_recovery_tick.tick(), if session_bound && !session_new_device && state.runtime_settings().rofl_recovery_enabled => {
                 if replay_recovery_task.as_ref().is_none_or(|task| task.0.is_finished()) {
                     let recovery_state = Arc::clone(state);
                     let recovery_config = config.clone();
@@ -2942,10 +3021,10 @@ async fn connect_once(
                     })));
                 }
             }
-            _ = diagnostic_log_tick.tick(), if session_bound && diagnostic_log_chunks_enabled => {
+            _ = diagnostic_log_tick.tick(), if session_bound && diagnostic_log_chunks_enabled && state.runtime_settings().diagnostic_log_sync_enabled => {
                 diagnostic_log_initial_sync_pending = true;
             }
-            _ = async {}, if session_bound && diagnostic_log_chunks_enabled && diagnostic_log_initial_sync_pending && !diagnostic_log_sync_running => {
+            _ = async {}, if session_bound && diagnostic_log_chunks_enabled && state.runtime_settings().diagnostic_log_sync_enabled && diagnostic_log_initial_sync_pending && !diagnostic_log_sync_running => {
                 mark_relay_branch(14);
                 diagnostic_log_initial_sync_pending = false;
                 diagnostic_log_sync_running = true;
@@ -2992,7 +3071,19 @@ async fn connect_once(
                     }
                 }
             }
-            _ = diagnostic_heartbeat_tick.tick(), if session_bound && diagnostic_reports_enabled => {
+            _ = reminder_stats_tick.tick(), if login_reminder_stats_supported => {
+                if let Ok(events) = tokio::task::spawn_blocking(session::login_reminder_stats::pending).await {
+                    for event in events {
+                        send_shared_relay_message(&writer, Message::Text(serde_json::to_string(&event)?.into()), "로그인 알림 통계 전송 실패").await?;
+                    }
+                }
+            }
+            _ = runtime_config_tick.tick(), if runtime_config_enabled => {
+                let revision = state.runtime_config.read().unwrap_or_else(|e| e.into_inner()).revision;
+                let message = json!({"type": "runtime_config_request", "revision": revision});
+                send_shared_relay_message(&writer, Message::Text(message.to_string().into()), "런타임 설정 요청 실패").await?;
+            }
+            _ = diagnostic_heartbeat_tick.tick(), if session_bound && diagnostic_reports_enabled && state.runtime_settings().health_snapshot_enabled => {
                 mark_relay_branch(6);
                 let report = AgentDiagnosticReport::new(
                     "lifecycle",
@@ -3009,7 +3100,7 @@ async fn connect_once(
                 let message = serde_json::to_string(&report)?;
                 send_shared_relay_message(&writer, Message::Text(message.into()), "운영 상태 스냅샷 전송 실패").await?;
             }
-            report = update_reports.recv(), if session_bound && update_diagnostics_enabled => {
+            report = update_reports.recv(), if session_bound && update_diagnostics_enabled && state.runtime_settings().update_diagnostics_enabled => {
                 mark_relay_branch(7);
                 match report {
                     Ok(report) => {
@@ -3106,7 +3197,7 @@ async fn connect_once(
                     }
                 }
             }
-            request = discord_presence_context_requests.recv(), if session_bound => {
+            request = discord_presence_context_requests.recv(), if session_bound && state.runtime_settings().discord_presence_context_enabled => {
                 mark_relay_branch(11);
                 match request {
                     Ok(()) => {
@@ -3524,6 +3615,16 @@ where
                 return Ok(());
             }
 
+            if parsed_action.is_some() && !state.runtime_settings().action_enabled(&action) {
+                let result = CommandResult::failure(request_id, "LCU command disabled by runtime config");
+                send_shared_relay_message(
+                    websocket,
+                    Message::Text(serde_json::to_string(&result)?.into()),
+                    "Relay 응답 전송 실패",
+                ).await?;
+                return Ok(());
+            }
+
             let payload = match command_auth::verify_command(
                 &action,
                 &payload,
@@ -3714,7 +3815,7 @@ where
             invite_code,
             discord_guild_id,
         } => {
-            if session_bound {
+            if session_bound && state.runtime_settings().discord_presence_context_enabled {
                 let context = if active {
                     match (discord_guild_id, invite_code) {
                         (Some(discord_guild_id), Some(invite_code)) => {
@@ -3748,7 +3849,7 @@ where
             content,
             timestamp_ms,
         } => {
-            if session_bound {
+            if session_bound && state.runtime_settings().discord_voice_overlay_enabled {
                 state.push_gamebar_voice_chat_message(VoiceChatOverlayMessage {
                     channel_id,
                     message_id,
@@ -3776,6 +3877,7 @@ where
         }
         IncomingMessage::LivePreviewControl { enabled, ttl_ms } => {
             if session_bound {
+                let enabled = enabled && state.runtime_settings().live_sharing_enabled && state.runtime_settings().live_preview_enabled;
                 crate::recording::set_live_preview_enabled(enabled, ttl_ms.unwrap_or(3_000));
                 state
                     .record_flight(
@@ -3798,6 +3900,7 @@ where
             bitrate,
         } => {
             if session_bound {
+                let enabled = enabled && state.runtime_settings().live_sharing_enabled && state.runtime_settings().live_sfu_enabled;
                 let ttl = ttl_ms.unwrap_or(15_000);
                 let result = crate::live_sfu::control(
                     app.clone(),
@@ -3854,6 +3957,7 @@ where
         | IncomingMessage::Pong
         | IncomingMessage::ForceReconnect { .. }
         | IncomingMessage::ServerHello { .. }
+        | IncomingMessage::RuntimeConfig { .. }
         | IncomingMessage::DeviceChallenge { .. }
         | IncomingMessage::EventAck { .. }
         | IncomingMessage::LiveDeltaResend { .. }

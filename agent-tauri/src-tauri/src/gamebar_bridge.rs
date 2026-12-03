@@ -28,6 +28,25 @@ use crate::{
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 const FRIEND_REFRESH_EVERY_TICKS: u8 = 3;
+static OVERLAY_SAFETY_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn overlay_safety_disabled() -> bool {
+    OVERLAY_SAFETY_DISABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn apply_overlay_safety(disabled: bool) {
+    OVERLAY_SAFETY_DISABLED.store(disabled, std::sync::atomic::Ordering::Release);
+    if disabled {
+        #[cfg(windows)]
+        {
+            if let Ok(mut input) = native_input_block_state().lock() { *input = NativeInputBlockState::default(); }
+            if let Ok(mut input) = external_click_test_state().lock() { *input = ExternalClickTestState::default(); }
+            set_gamebar_input_shield_visible(false);
+        }
+    }
+    if let Err(error) = crate::session::save_overlay_safety_marker(disabled) {
+        eprintln!("[overlay safety] marker: {error}");
+    }
+}
+
 #[cfg(windows)]
 const OVERLAY_UPDATE_INTERVAL: Duration = Duration::from_secs(300);
 #[cfg(windows)]
@@ -322,6 +341,7 @@ fn gamebar_input_shield_thread() {
 
 #[cfg(windows)]
 fn set_gamebar_input_shield_visible(visible: bool) {
+    let visible = visible && !overlay_safety_disabled();
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
@@ -359,6 +379,10 @@ fn set_gamebar_input_shield_visible(visible: bool) {
 }
 
 pub(crate) fn start(app: AppHandle, state: Arc<AppState>) {
+    if crate::session::overlay_safety_marker() {
+        apply_overlay_safety(true);
+        tauri::async_runtime::spawn(async { let _ = stop_yummi_widget_process().await; });
+    }
     let watcher_state = state.clone();
     tauri::async_runtime::spawn(async move {
         watch_snapshot(watcher_state).await;
@@ -446,8 +470,10 @@ async fn watch_overlay_updates(state: Arc<AppState>) {
         // Missing updater simply means the overlay has never been installed.
         // Other failures are persisted by check_overlay_update() so update problems
         // are diagnosable instead of silently disappearing.
+        if !overlay_safety_disabled() {
         if let Err(error) = check_overlay_update(false).await {
             append_gamebar_update_log(&format!("오버레이 업데이트 확인 실패: {error}"));
+        }
         }
 
         tokio::select! {
@@ -516,6 +542,7 @@ async fn collect_snapshot(
     refresh_friends: bool,
     cached_online_friends: &[String],
 ) -> GameBarSnapshot {
+    if overlay_safety_disabled() { return GameBarSnapshot::default(); }
     let config = state.config.read().await.clone();
     let path = if let Some(path) = state.lcu_lockfile_path() {
         Some(path)
@@ -588,6 +615,7 @@ async fn collect_snapshot(
     };
 
     GameBarSnapshot {
+        overlay_safety_disabled: false,
         connected: true,
         riot_id,
         phase,
@@ -1200,7 +1228,7 @@ unsafe extern "system" fn native_input_block_hook(
         },
     };
 
-    if code >= 0 {
+    if code >= 0 && !overlay_safety_disabled() {
         let message = wparam.0 as u32;
         if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP {
             let hook = &*(lparam.0 as *const MSLLHOOKSTRUCT);
@@ -1314,6 +1342,7 @@ fn external_mouse_input_thread() {
     let mut was_down = false;
     let mut was_f9_down = false;
     loop {
+        if overlay_safety_disabled() { was_down = false; was_f9_down = false; std::thread::sleep(Duration::from_millis(100)); continue; }
         let f9_down = unsafe { GetAsyncKeyState(VK_F9.0 as i32) } < 0;
         if f9_down && !was_f9_down {
             if let Ok(mut state) = external_click_test_state().lock() {
@@ -1492,6 +1521,7 @@ fn external_mouse_input_thread() {
 
 #[cfg(windows)]
 fn sync_external_click_test(parsed: &Value) -> String {
+    if overlay_safety_disabled() { return json_response(false, "Yummi overlay safety disabled"); }
     let active = parsed
         .get("active")
         .and_then(Value::as_bool)
@@ -2540,6 +2570,7 @@ fn handle_command(app: &AppHandle, state: Arc<AppState>, raw: &str) -> String {
             return json_response(false, "잘못된 명령 형식입니다.");
         }
     };
+    if overlay_safety_disabled() { return json_response(false, "Yummi overlay safety disabled"); }
     let command = parsed
         .get("command")
         .and_then(Value::as_str)
@@ -2995,7 +3026,9 @@ fn append_gamebar_update_log(message: &str) {
 
 #[cfg(windows)]
 async fn check_overlay_update(force_finalize_requested: bool) -> Result<(), String> {
+    if overlay_safety_disabled() { return Ok(()); }
     let _guard = overlay_install_lock().lock().await;
+    if overlay_safety_disabled() { return Ok(()); }
     use std::os::windows::process::CommandExt;
     use std::{env, fs, path::PathBuf, process::Command};
 
@@ -3382,8 +3415,10 @@ pub(crate) async fn install_overlay_latest() -> Result<OverlayInstallStatus, Str
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let _guard = overlay_install_lock().lock().await;
+    if overlay_safety_disabled() { return Err("Yummi overlay safety disabled".into()); }
     append_gamebar_update_log("Agent 버튼에서 오버레이 최초 설치 시작");
     let (target, archive) = fetch_verified_overlay_archive().await?;
+    if overlay_safety_disabled() { return Err("Yummi overlay safety disabled".into()); }
     let updater_dir = gamebar_updater_dir()?;
     let updater = stage_overlay_updater(&archive, &updater_dir)?;
     let zip_path = updater_dir.join("verified-install.zip");
@@ -3737,3 +3772,37 @@ mod tests {
         );
     }
 }
+
+#[cfg(windows)]
+pub(crate) async fn remove_yummi_widget_local() -> Result<OverlayInstallStatus, String> {
+    use std::os::windows::process::CommandExt;
+    let _guard = overlay_install_lock().lock().await;
+    let output = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; Get-AppxPackage -Name 'YummiGameBarWidget' | Where-Object { $_.Name -eq 'YummiGameBarWidget' -and $_.Publisher -in @('CN=Yummi','CN=Yummi Game Bar Overlay') } | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop }"])
+            .creation_flags(0x08000000).output()
+    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).chars().take(400).collect()); }
+    overlay_install_status()
+}
+#[cfg(not(windows))]
+pub(crate) async fn remove_yummi_widget_local() -> Result<OverlayInstallStatus, String> {
+    Err("Windows only".into())
+}
+
+#[cfg(windows)]
+pub(crate) async fn stop_yummi_widget_process() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Exact current-user package path, not GameBar or other programs.
+    let output = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; $sid=(Get-Process -Id $PID).SessionId; $packages=Get-AppxPackage -Name 'YummiGameBarWidget' | Where-Object { $_.Name -eq 'YummiGameBarWidget' -and $_.Publisher -in @('CN=Yummi','CN=Yummi Game Bar Overlay') }; foreach($p in $packages){ if($p.InstallLocation){ $prefix=$p.InstallLocation.TrimEnd([char]92)+[char]92; Get-Process | Where-Object { try { $_.SessionId -eq $sid -and $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Stop-Process -Force -ErrorAction Stop } }"])
+            .creation_flags(0x08000000).output()
+    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).chars().take(400).collect()); }
+    Ok(())
+}
+#[cfg(not(windows))]
+pub(crate) async fn stop_yummi_widget_process() -> Result<(), String> { Ok(()) }
