@@ -278,6 +278,18 @@ fn release_sequence(label: &str, version: &str, channel: &str) -> Option<Vec<u64
     numeric_identifier(label.trim().strip_prefix(&prefix)?)
 }
 
+fn is_stable_track_migration(
+    current_version: &str,
+    target: &UpdateTarget,
+    configured_channel: &str,
+) -> bool {
+    configured_channel.trim() == "stable"
+        && current_version.trim() == "0.8.0"
+        && target.channel.as_deref() == Some("stable")
+        && target.release_label.as_deref() == Some(target.version.as_str())
+        && version_tuple(&target.version).is_some_and(|v| v.0 == 0 && v.1 == 7 && v.2 >= 42)
+}
+
 fn is_newer_target(
     target: &UpdateTarget,
     current_version: &str,
@@ -292,7 +304,12 @@ fn is_newer_target(
         return false;
     };
     if remote_version != local_version {
-        return remote_version > local_version;
+        // A previously published 0.8.0 build may be on the stable track.
+        // Allow only the documented 0.8.0 -> maintained 0.7.x migration,
+        // when the local configured channel is stable and the signed target
+        // explicitly declares stable. All ordinary downgrade rules remain.
+        return remote_version > local_version
+            || is_stable_track_migration(current_version, target, configured_channel);
     }
 
     let channel = configured_channel.trim();
@@ -1214,7 +1231,7 @@ async fn check_and_apply_update_inner(
         // A promoted beta/stable release may reuse the exact candidate binary.
         // In that case no executable update is necessary, but the runtime release
         // identity must still be synchronized from the signed manifest.
-        if current_build_matches_target(&target) {
+        if update_channel_matches(&target, &config.update_channel) && current_build_matches_target(&target) {
             if let Ok(executable) = std::env::current_exe() {
                 if let Some(dir) = executable.parent() {
                     if persist_release_identity(dir, &target).is_ok() {
@@ -1567,6 +1584,29 @@ mod tests {
             "20261121.999",
             "beta",
         ));
+    }
+
+    #[test]
+    fn legacy_stable_track_migration_is_narrow_and_obeys_rollout() {
+        let mut target: UpdateTarget = serde_json::from_value(serde_json::json!({
+            "version": "0.7.42", "channel": "stable", "releaseLabel": "0.7.42",
+            "rolloutPercent": 100
+        })).unwrap();
+        assert!(should_apply_target(&target, "0.8.0", "0.8.0-candidate.359", "20261201.359", "stable"));
+        assert!(should_apply_target(&target, "0.8.0", "0.8.0-dev.328", "20261111.327", "stable"));
+        assert!(!should_apply_target(&target, "0.8.0", "0.8.0-beta.71", "20261203.374", "beta"));
+        assert!(!should_apply_target(&target, "0.8.0", "0.8.0-dev.328", "20261111.327", "dev"));
+        assert!(!should_apply_target(&target, "0.8.1", "0.8.1", "local", "stable"));
+        target.rollout_percent = Some(0);
+        assert!(!should_apply_target(&target, "0.8.0", "0.8.0", "local", "stable"));
+        target.rollout_percent = Some(100);
+        target.version = "0.7.41".into();
+        target.release_label = Some("0.7.41".into());
+        assert!(!should_apply_target(&target, "0.8.0", "0.8.0", "local", "stable"));
+        target.version = "0.7.42".into();
+        target.release_label = Some("0.7.42".into());
+        target.channel = Some("dev".into());
+        assert!(!should_apply_target(&target, "0.8.0", "0.8.0", "local", "stable"));
     }
 
     #[test]

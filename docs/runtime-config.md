@@ -79,3 +79,6 @@ An online, unbound Agent checks the reminder after verified config and the sessi
 
 ## Startup and update window diagnostics
 Automatic updates resample main-window visibility immediately before the updater handoff. A visible window is reopened; a tray-hidden/absent window stays hidden. The explicit manual beta action still requests a visible restart. The updater includes a random launch ID in both normal and rollback launches. Logs correlate the pre-update window state with post-launch actual visibility, presence, minimized state, and match result. Normal startup and interactive installer launch outcomes are also logged, including missing windows and retries. Records remain local until a linked Agent uploads diagnostics; these are window-state observations, not proof that WebView rendering was successful.
+
+## Legacy update track migration
+A current 0.8.0 agent with local stable-channel selection may install a signed stable 0.7.x release at or above 0.7.42, with the exact stable release label and normal rollout/minimum-version checks. No other downgrade or cross-channel install is permitted. The dev bridge stays on dev until the user selects another channel. Agents built before this rule and already stuck on stable 0.8.0 need the official stable installer once, because their old updater rejects the lower semver before downloading it.

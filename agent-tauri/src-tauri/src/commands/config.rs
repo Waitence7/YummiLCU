@@ -71,6 +71,10 @@ pub(crate) async fn save_config(
         return Err(summary);
     }
 
+    let previous_channel = state.config.read().await.update_channel.clone();
+    if previous_channel != config.update_channel {
+        state.record_flight("update_policy", format!("channel_changed from={} to={}", previous_channel, config.update_channel)).await;
+    }
     state.record_flight("config", "saved").await;
     let relay_url_changed =
         state.config.read().await.relay_public_base_url != config.relay_public_base_url;
