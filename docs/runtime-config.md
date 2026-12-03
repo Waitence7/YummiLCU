@@ -73,3 +73,9 @@ The capture library crops mismatched DirectX surfaces rather than scaling
 them. When geometry differs, Agent uses an explicit whole-frame BGRA
 resampling path; native-sized frames continue using DirectX. This fallback
 may cost additional CPU and requires Windows performance/orientation testing.
+
+## Login reminder on startup
+An online, unbound Agent checks the reminder after verified config and the session restoration grace period. No prior login marker is required. Fresh installs, expired sessions and background startup/reconnect use the same path. The persisted 24-hour default cooldown, explicit manual logout and opt-out are respected. The installer opens the main window independently of the reminder; browser OAuth opens only on a user action.
+
+## Startup and update window diagnostics
+Automatic updates resample main-window visibility immediately before the updater handoff. A visible window is reopened; a tray-hidden/absent window stays hidden. The explicit manual beta action still requests a visible restart. The updater includes a random launch ID in both normal and rollback launches. Logs correlate the pre-update window state with post-launch actual visibility, presence, minimized state, and match result. Normal startup and interactive installer launch outcomes are also logged, including missing windows and retries. Records remain local until a linked Agent uploads diagnostics; these are window-state observations, not proof that WebView rendering was successful.

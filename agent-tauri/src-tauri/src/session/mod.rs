@@ -99,14 +99,6 @@ fn reminder_now_secs() -> u64 {
 
 fn reminder_marker(name: &str) -> PathBuf { data_dir().join(name) }
 
-pub(crate) fn remember_successful_login() {
-    if let Err(error) = fs::create_dir_all(data_dir()).and_then(|_| fs::write(reminder_marker("had-discord-login.flag"), b"1")) {
-        eprintln!("[login reminder] prior login marker: {error}");
-    }
-}
-pub(crate) fn had_previous_login() -> bool {
-    reminder_marker("had-discord-login.flag").is_file()
-}
 pub(crate) fn reminder_due(interval_hours: u64) -> bool {
     if auto_login_suppressed() || reminder_marker("login-reminder-opt-out.flag").exists() {
         return false;

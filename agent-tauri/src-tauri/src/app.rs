@@ -24,6 +24,7 @@ use crate::{
 const INSTALLER_SHUTDOWN_ARG: &str = "--shutdown-for-install";
 const BACKGROUND_START_ARG: &str = "--background";
 const POST_INSTALL_LAUNCH_PREFIX: &str = "--post-install-launch=";
+const POST_UPDATE_LAUNCH_PREFIX: &str = "--post-update-launch=";
 const RELAY_SUPERVISOR_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const POST_INSTALL_PARENT_WAIT_MS: u32 = 15_000;
@@ -41,6 +42,7 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
     let shutdown_on_start = installer_shutdown_requested(&args);
     let startup_post_install_parent_pid = post_install_parent_pid(&args);
     let start_hidden = background_start_requested(&args);
+    let startup_update_id = post_update_launch_id(&args);
     let state = Arc::new(AppState::new(config));
     let update_state = state.clone();
     let connect_state = state.clone();
@@ -68,7 +70,17 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
                     return;
                 }
             }
-            tray::request_main_window(app);
+            if let Some(id) = post_update_launch_id(&args) {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    let expected = !background_start_requested(&args);
+                    if expected { tray::request_main_window(app); }
+                    schedule_launch_observation(app.clone(), state.inner().clone(), "post_update_launch", expected, Some(id), "single_instance");
+                    return;
+                }
+            }
+            if !background_start_requested(&args) {
+                tray::request_main_window(app);
+            }
         }));
     }
 
@@ -146,6 +158,8 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
             }
             let launch_mode = if startup_post_install_parent_pid.is_some() {
                 "post_install"
+            } else if startup_update_id.is_some() {
+                "post_update"
             } else if start_hidden {
                 "background"
             } else {
@@ -240,8 +254,18 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
                     parent_pid,
                     "primary",
                 );
-            } else if !start_hidden {
-                tray::request_main_window(app.handle());
+            } else {
+                if !start_hidden {
+                    tray::request_main_window(app.handle());
+                }
+                schedule_launch_observation(
+                    app.handle().clone(),
+                    update_state.clone(),
+                    if startup_update_id.is_some() { "post_update_launch" } else { "startup_window" },
+                    !start_hidden,
+                    startup_update_id,
+                    "primary",
+                );
             }
             let handle = app.handle().clone();
             spawn_monitored(
@@ -368,6 +392,37 @@ fn post_install_parent_pid(args: &[String]) -> Option<u32> {
     })
 }
 
+fn post_update_launch_id(args: &[String]) -> Option<uuid::Uuid> {
+    args.iter().find_map(|arg| arg.strip_prefix(POST_UPDATE_LAUNCH_PREFIX).and_then(|value| uuid::Uuid::parse_str(value).ok()))
+}
+
+// Read actual window state without showing a hidden window or overriding a
+// user's subsequent close. A visible window is observed as soon as it exists.
+fn schedule_launch_observation(
+    app: AppHandle, state: Arc<AppState>, category: &'static str,
+    expected: bool, id: Option<uuid::Uuid>, source: &'static str,
+) {
+    spawn_monitored(state.clone(), "ui", "task_panicked", async move {
+        let id = id.map(|v| v.to_string()).unwrap_or_else(|| "none".into());
+        state.record_flight(category, format!("received source={source} launch_id={id} expected_visible={expected}")).await;
+        for attempt in 1..=12 {
+            sleep(Duration::from_millis(500)).await;
+            let window = app.get_webview_window("main");
+            let visible = window.as_ref().and_then(|w| w.is_visible().ok());
+            let minimized = window.as_ref().and_then(|w| w.is_minimized().ok());
+            let actual = if window.is_none() { Some(false) } else { visible };
+            if actual == Some(expected) || attempt == 12 {
+                let detail = format!("launch_id={id} expected_visible={expected} actual_visible={actual:?} present={} minimized={minimized:?} attempt={attempt} matched={}", window.is_some(), actual == Some(expected));
+                state.record_flight(category, &detail).await;
+                if category == "post_update_launch" {
+                    state.report_update_diagnostic(if actual == Some(expected) { "install_success" } else { "failure" }, format!("post_update_window {detail}"), Some(env!("CARGO_PKG_VERSION").into())).await;
+                }
+                return;
+            }
+        }
+    });
+}
+
 fn schedule_post_install_window(
     app: AppHandle,
     state: Arc<AppState>,
@@ -389,22 +444,19 @@ fn schedule_post_install_window(
         for attempt in 1..=4 {
             tray::request_main_window(&app);
             sleep(Duration::from_millis(450)).await;
-            if let Some(window) = app.get_webview_window("main") {
-                let visible = window.is_visible().unwrap_or(false);
-                state
-                    .record_flight(
-                        "post_install_launch",
-                        format!("window_ready attempt={attempt} visible={visible}"),
-                    )
-                    .await;
-                if visible {
-                    return;
-                }
+            let window = app.get_webview_window("main");
+            let visible = window.as_ref().and_then(|w| w.is_visible().ok());
+            let detail = format!("window_ready attempt={attempt} present={} visible={}", window.is_some(), visible.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into()));
+            state.record_flight("post_install_launch", &detail).await;
+            if visible == Some(true) {
+                state.report_update_diagnostic("install_success", format!("post_install_window {detail}"), Some(env!("CARGO_PKG_VERSION").into())).await;
+                return;
             }
         }
         state
             .record_flight("post_install_launch", "window_not_visible_after_retries")
             .await;
+        state.report_update_diagnostic("failure", "post_install_window_not_visible_after_retries", Some(env!("CARGO_PKG_VERSION").into())).await;
         state
             .report_unexpected_error(
                 "ui",
@@ -989,7 +1041,7 @@ async fn watch_lcu(app: AppHandle, state: Arc<AppState>) {
 mod tests {
     use super::{
         background_start_requested, installer_shutdown_requested, post_install_parent_pid,
-        should_keep_running,
+        should_keep_running, post_update_launch_id,
     };
 
     #[test]
@@ -1034,6 +1086,13 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn update_launch_identity_requires_valid_uuid() {
+        let id = uuid::Uuid::nil();
+        assert_eq!(post_update_launch_id(&[format!("--post-update-launch={id}")]), Some(id));
+        assert_eq!(post_update_launch_id(&["--post-update-launch=invalid".into()]), None);
     }
 
     #[test]

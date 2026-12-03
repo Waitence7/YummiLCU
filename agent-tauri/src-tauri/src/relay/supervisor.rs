@@ -2404,6 +2404,8 @@ async fn connect_once(
     let mut session_new_device = false;
     let mut last_identity_hello_at: Option<Instant> = None;
     let mut runtime_config_enabled = false;
+    let mut runtime_config_received = false;
+    let mut reminder_checked_after_grace = false;
     let mut login_reminder_stats_supported = false;
     let mut reminder_stats_tick = interval(Duration::from_secs(15));
     reminder_stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -2640,11 +2642,13 @@ async fn connect_once(
                                     if !applied {
                                         state.record_flight("runtime_config", "rejected invalid or stale settings").await;
                                     } else {
+                                        runtime_config_received = true;
                                         let current = state.runtime_settings();
                                         if !current.login_reminder_enabled {
                                             crate::commands::window::close_login_reminder(app);
-                                        } else if *needs_login && !session_bound && !user_initiated_login {
-                                            crate::commands::window::maybe_show_login_reminder(app, state, session.bound_discord_id.is_some() || session::had_previous_login());
+                                        } else if should_check_login_reminder(session_bound, *needs_login, user_initiated_login, runtime_config_received, auth_started.elapsed()) {
+                                            reminder_checked_after_grace = true;
+                                            crate::commands::window::maybe_show_login_reminder(app, state);
                                         }
                                         // Keep the emergency stop across disconnect/restart. An unbound
                                         // guest reply must never clear a previously applied account stop.
@@ -2692,8 +2696,14 @@ async fn connect_once(
                                 }
                             }
                             IncomingMessage::ServerHello { protocol_version, capabilities } => {
-                                runtime_config_enabled = *protocol_version >= 1
+                                let supports_runtime_config = *protocol_version >= 1
                                     && capabilities.get("runtime_config_v1") == Some(&true);
+                                if supports_runtime_config && !runtime_config_enabled {
+                                    // Device proof is sent before this server hello. Request config
+                                    // immediately rather than relying on the 60-second timer.
+                                    send_shared_relay_message(&writer, Message::Text(json!({"type":"runtime_config_request"}).to_string().into()), "초기 런타임 설정 요청 실패").await?;
+                                }
+                                runtime_config_enabled = supports_runtime_config;
                                 login_reminder_stats_supported = *protocol_version >= 1
                                     && capabilities.get("login_reminder_stats_v1") == Some(&true);
                                 durable_replay_enabled = *protocol_version >= 1
@@ -2787,7 +2797,6 @@ async fn connect_once(
                                 *needs_login = false;
                                 crate::commands::window::close_login_reminder(app);
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    session::remember_successful_login();
                                     session::login_reminder_stats::succeeded();
                                 }).await;
                                 let is_new_device = trust_level.as_deref() == Some("new_device");
@@ -3281,6 +3290,14 @@ async fn connect_once(
                         open_login_url(app, &config.login_url(&session.session_id)?)?;
                         state.record_flight("relay", "oauth_browser_opened_by_user").await;
                     }
+                }
+                // On a fresh install or reconnect, wait for session restoration
+                // and verified config, then check immediately once login is needed.
+                if !reminder_checked_after_grace
+                    && should_check_login_reminder(session_bound, *needs_login, user_initiated_login, runtime_config_received, auth_started.elapsed())
+                {
+                    reminder_checked_after_grace = true;
+                    crate::commands::window::maybe_show_login_reminder(app, state);
                 }
             }
             Some(batch) = lcu_poll_rx.recv(), if session_bound => {
@@ -4956,6 +4973,10 @@ fn should_start_login(session_bound: bool, login_opened: bool, elapsed: Duration
     !session_bound && !login_opened && elapsed >= SESSION_RESTORE_TIMEOUT
 }
 
+fn should_check_login_reminder(session_bound: bool, needs_login: bool, user_initiated: bool, config_received: bool, elapsed: Duration) -> bool {
+    !session_bound && needs_login && !user_initiated && config_received && elapsed >= SESSION_RESTORE_TIMEOUT
+}
+
 fn oauth_browser_should_open(user_initiated_login: bool, login_required: bool) -> bool {
     user_initiated_login && login_required
 }
@@ -5370,6 +5391,17 @@ mod tests {
         assert!(!oauth_browser_should_open(false, true));
         assert!(!oauth_browser_should_open(true, false));
         assert!(!oauth_browser_should_open(false, false));
+    }
+
+    #[test]
+    fn startup_reminder_waits_for_config_and_restore_grace() {
+        let t = SESSION_RESTORE_TIMEOUT;
+        assert!(should_check_login_reminder(false, true, false, true, t));
+        assert!(!should_check_login_reminder(false, true, false, false, t));
+        assert!(!should_check_login_reminder(true, true, false, true, t));
+        assert!(!should_check_login_reminder(false, false, false, true, t));
+        assert!(!should_check_login_reminder(false, true, true, true, t));
+        assert!(!should_check_login_reminder(false, true, false, true, t - Duration::from_millis(1)));
     }
 
     #[test]
