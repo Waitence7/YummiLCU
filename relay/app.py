@@ -6059,13 +6059,16 @@ async def internal_match_friend_presence(
     lease_key = f"lcu:match_friend_presence:lease:v1:{body.actor}"
     if body.mode == "lease":
         agent = conn.agent_info(actor) or {}
-        if (body.actor in consent and len(consent) > 1 and connection_id and conn.is_online(actor)
+        # Only the viewer's own Agent may inspect their own LCU friend list.
+        # Other match participants never need to opt in to this private view.
+        if (connection_id and conn.is_online(actor)
             and conn.trust_level_for_discord(actor) == "trusted"
             and agent.get("lcu_ready") is True
             and agent.get("capabilities", {}).get("match_friend_presence_v1")):
             token = secrets.token_hex(16)
-            lease_payload = json.dumps({"token":token,"match":body.match_id,"connection":connection_id,"consent":consent})
-            if await r.set(lease_key, lease_payload, ex=20, nx=True):
+            lease_payload = json.dumps({"token":token,"match":body.match_id,"connection":connection_id,"allowed":ids,"actor":body.actor})
+            # Shorter than the Web's 20-second refresh interval.
+            if await r.set(lease_key, lease_payload, ex=15, nx=True):
                 base["lease"] = token
         return JSONResponse(base, headers=headers)
     if body.mode == "store":
@@ -6076,22 +6079,23 @@ async def internal_match_friend_presence(
             lease = {}
         if (body.lease and lease.get("token") == body.lease and lease.get("match") == body.match_id
             and connection_id and lease.get("connection") == connection_id and conn.is_online(actor)
-            and body.actor in consent and lease.get("consent", {}).get(body.actor) == consent[body.actor]):
+            and lease.get("actor") == body.actor and body.actor in lease.get("allowed", [])):
             if any(len(rows) > 50 for rows in (body.online, body.offline, body.addable)):
                 raise HTTPException(400, "too many observations")
+            allowed = set(ids) & set(lease["allowed"])
             def validate_rows(rows):
                 observations = {}
                 for did, riot_id in rows.items():
                     valid = league_presence_riot_id({"online":True,"riot_id":riot_id})
-                    if did != body.actor and did in consent and lease["consent"].get(did) == consent[did] and valid:
-                        observations[did] = {"riot_id":valid,"consent":consent[did]}
+                    if did != body.actor and did in allowed and valid:
+                        observations[did] = {"riot_id":valid}
                 return observations
             await r.set(observation_key(body.actor, connection_id),
-                        json.dumps({"source_consent":consent[body.actor],"online":validate_rows(body.online),"offline":validate_rows(body.offline),"addable":validate_rows(body.addable)}), ex=40)
+                        json.dumps({"online":validate_rows(body.online),"offline":validate_rows(body.offline),"addable":validate_rows(body.addable)}), ex=40)
         return JSONResponse(base, headers=headers)
     # Private view: only the authenticated viewer's own Agent observation.
     # Never enumerate or merge other participants' observation keys.
-    if body.actor not in consent or not connection_id or not conn.is_online(actor):
+    if not connection_id or not conn.is_online(actor):
         return JSONResponse(base, headers=headers)
     raw = await r.get(observation_key(body.actor, connection_id))
     if not raw or not conn.is_online(actor) or conn.connection_quality(actor).get("connection_id") != connection_id:
@@ -6100,12 +6104,12 @@ async def internal_match_friend_presence(
         row = json.loads(decode(raw))
     except (TypeError, ValueError):
         return JSONResponse(base, headers=headers)
-    if not isinstance(row, dict) or row.get("source_consent") != consent[body.actor]:
+    if not isinstance(row, dict):
         return JSONResponse(base, headers=headers)
     for field, output in (("online","observations"),("offline","offline"),("addable","addable")):
         observations = {}
         for target, observation in row.get(field, {}).items():
-            if target != body.actor and target in consent and observation.get("consent") == consent[target]:
+            if target != body.actor and target in ids and isinstance(observation, dict):
                 valid = league_presence_riot_id({"online":True,"riot_id":observation.get("riot_id")})
                 if valid:
                     observations[target] = [valid]
