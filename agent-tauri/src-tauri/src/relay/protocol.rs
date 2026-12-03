@@ -75,6 +75,8 @@ pub(crate) enum IncomingMessage {
         #[serde(default)]
         capabilities: BTreeMap<String, bool>,
     },
+    #[serde(rename = "runtime_config")]
+    RuntimeConfig { schema: u32, revision: u64, account_bound: bool, settings: Value },
     #[serde(rename = "device_challenge")]
     DeviceChallenge { challenge_id: String, nonce: String },
     #[serde(rename = "event_ack")]
@@ -542,6 +544,8 @@ pub(crate) struct AgentCapabilities {
     heartbeat: bool,
     relay_reconnect: bool,
     event_ack: bool,
+    runtime_config_v1: bool,
+    login_reminder_stats_v1: bool,
     durable_event_replay: bool,
     runes: bool,
     rewards: bool,
@@ -576,6 +580,8 @@ impl AgentCapabilities {
             heartbeat: true,
             relay_reconnect: true,
             event_ack: true,
+            runtime_config_v1: true,
+            login_reminder_stats_v1: true,
             durable_event_replay: true,
             runes: true,
             rewards: true,

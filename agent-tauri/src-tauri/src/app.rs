@@ -101,6 +101,7 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
             crate::commands::overlay::get_overlay_controls_status,
             crate::commands::overlay::set_overlay_control,
             crate::commands::overlay::install_overlay,
+            crate::commands::overlay::remove_disabled_overlay,
             crate::commands::overlay::reset_overlay_tutorial,
             crate::commands::overlay::reset_development_onboarding,
             crate::commands::recording::get_recording_status,
@@ -118,6 +119,7 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
             crate::commands::update::get_beta_release_info,
             crate::commands::update::open_beta_download,
             crate::commands::update::apply_beta_update_now,
+            crate::commands::window::dismiss_login_reminder,
             crate::commands::window::hide_main_window,
             crate::commands::window::complete_tray_hide,
             crate::commands::window::minimize_main_window,
@@ -308,6 +310,11 @@ pub(crate) fn run() -> Result<(), tauri::Error> {
             // always starts from a clean WebView state. Background workers stay alive.
             api.prevent_close();
             tray::request_animated_hide(app);
+        }
+        RunEvent::WindowEvent {
+            label, event: WindowEvent::CloseRequested { .. }, ..
+        } if label == "login-reminder" => {
+            crate::commands::window::record_reminder_close(app);
         }
         RunEvent::ExitRequested { code, api, .. } => {
             if should_keep_running(code) {
@@ -605,7 +612,7 @@ async fn watch_game_recording(app: AppHandle, state: Arc<AppState>) {
             break;
         }
 
-        let enabled = state.config.read().await.auto_record_league_games;
+        let enabled = state.config.read().await.auto_record_league_games && state.runtime_settings().recording_enabled && state.runtime_settings().auto_recording_enabled;
         if !enabled {
             last_start_error = None;
             last_start_failure = None;
@@ -805,7 +812,7 @@ async fn watch_game_recording(app: AppHandle, state: Arc<AppState>) {
                 // settings change during LCU polling can start a new capture
                 // *after* the disable command has already returned.
                 let auto_start_guard = state.command_lock.lock().await;
-                if !state.config.read().await.auto_record_league_games {
+                if !state.config.read().await.auto_record_league_games || !state.runtime_settings().recording_enabled || !state.runtime_settings().auto_recording_enabled {
                     drop(auto_start_guard);
                     tokio::select! {
                         _ = sleep(Duration::from_secs(2)) => {}
@@ -816,11 +823,13 @@ async fn watch_game_recording(app: AppHandle, state: Arc<AppState>) {
                     continue;
                 }
                 let game_id_for_worker = game_id.clone();
+                let profile = state.runtime_settings().into();
                 let result = tokio::task::spawn_blocking(move || {
                     crate::recording::start_auto_game_recording(
                         game_id_for_worker,
                         riot_id,
                         game_clock_offset_ms,
+                        profile,
                     )
                 })
                 .await;

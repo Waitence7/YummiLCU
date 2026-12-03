@@ -130,6 +130,7 @@ pub(crate) async fn set_live_control_enabled(
     profile: String,
     fps: u32,
 ) -> Result<LiveControlStatus, String> {
+    if enabled && !state.runtime_settings().live_sharing_enabled { return Err("라이브 기능이 비활성화되었습니다.".into()); }
     let profile = profile.trim().to_ascii_lowercase();
     let status = request_live_control(state.inner(), Some(enabled), &profile, fps).await?;
     sync_live_overlay_toast(state.inner(), &status);

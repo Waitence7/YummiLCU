@@ -392,9 +392,9 @@ export function App() {
           <div hidden={tab !== "history"} className="h-full">
             <MatchHistoryTab connected={state.lcu} active={tab === "history"} discordId={state.discord_id} />
           </div>
-          {tab === "recording" && <RecordingTab relayConnected={state.relay} lcuConnected={state.lcu} />}
+          {tab === "recording" && <RecordingTab relayConnected={state.relay} lcuConnected={state.lcu} recordingEnabled={state.runtime_settings?.recording_enabled ?? true} autoRecordingAllowed={state.runtime_settings?.auto_recording_enabled ?? true} clipEnabled={state.runtime_settings?.clip_buffer_enabled ?? true} liveEnabled={state.runtime_settings?.live_sharing_enabled ?? true} />}
           {tab === "overlay" && (
-            <OverlayTab releaseChannel={state.release_channel ?? state.config.UpdateChannel} />
+            <OverlayTab releaseChannel={state.release_channel ?? state.config.UpdateChannel} tutorialResetEnabled={state.runtime_settings?.beta_overlay_tutorial_reset_enabled ?? true} onboardingResetEnabled={state.runtime_settings?.beta_overlay_onboarding_reset_enabled ?? true} overlayEnabled={state.runtime_settings?.overlay_enabled ?? true} removalRequested={state.runtime_settings?.overlay_removal_requested ?? false} />
           )}
           {tab === "guild" && (
             <GuildMatchTab

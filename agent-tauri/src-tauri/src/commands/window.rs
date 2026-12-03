@@ -5,7 +5,7 @@ use std::sync::{
 
 use tauri::{AppHandle, Manager, State};
 
-use crate::{state::AppState, tray};
+use crate::{state::AppState, tray, session};
 
 static WINDOW_MOTION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static WINDOW_ROTATION_BITS: AtomicU64 = AtomicU64::new(0.0f64.to_bits());
@@ -1405,4 +1405,65 @@ mod tests {
         assert!(centered.abs() < 0.001);
         assert!(edge > 300.0);
     }
+}
+
+
+// A separate small WebView is usable even while the main window is in the tray.
+static REMINDER_OPENING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn maybe_show_login_reminder(app: &AppHandle, state: &Arc<AppState>, prior_login: bool) {
+    let settings = state.runtime_settings();
+    if !prior_login || !settings.login_reminder_enabled
+        || !session::reminder_due(settings.login_reminder_interval_hours)
+        || app.get_webview_window("login-reminder").is_some()
+        || REMINDER_OPENING.swap(true, Ordering::AcqRel) { return; }
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        if state.oauth_pending().await {
+            let window_app = app.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                tauri::WebviewWindowBuilder::new(&window_app, "login-reminder", tauri::WebviewUrl::App("index.html".into()))
+                    .title("Discord 로그인 안내").inner_size(440.0, 235.0)
+                    .resizable(false).decorations(false).center().visible(false).build()
+                    .map_err(|e| e.to_string())
+            }).await;
+            match result {
+                Ok(Ok(window)) => {
+                    if state.oauth_pending().await && state.runtime_settings().login_reminder_enabled
+                        && !session::auto_login_suppressed() {
+                        if window.show().is_ok() {
+                            if let Err(error) = session::mark_reminder_shown() { eprintln!("[login reminder] cooldown: {error}"); }
+                            session::login_reminder_stats::shown();
+                        } else { let _ = window.destroy(); }
+                    } else { let _ = window.destroy(); }
+                }
+                Ok(Err(error)) => { state.record_flight("login_reminder", error).await; }
+                Err(error) => { state.record_flight("login_reminder", error.to_string()).await; }
+            }
+        }
+        REMINDER_OPENING.store(false, Ordering::Release);
+    });
+}
+pub(crate) fn close_login_reminder(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("login-reminder") { let _ = window.destroy(); }
+}
+pub(crate) fn record_reminder_close(app: &AppHandle) {
+    let _ = app;
+    session::login_reminder_stats::record("closed");
+}
+#[tauri::command]
+pub(crate) async fn dismiss_login_reminder(
+    window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>, action: String, never_show_again: bool
+) -> Result<(), String> {
+    if window.label() != "login-reminder" { return Err("invalid reminder window".into()); }
+    let event = match action.as_str() { "login" => "login_clicked", "later" => "later", "close" => "closed", _ => return Err("invalid reminder action".into()) };
+    if never_show_again { session::opt_out_reminder().map_err(|e| e.to_string())?; }
+    session::login_reminder_stats::record(event);
+    if never_show_again { session::login_reminder_stats::record("opt_out"); }
+    if action == "login" && state.oauth_pending().await {
+        let app = window.app_handle().clone();
+        session::clear_auto_login_suppression().map_err(|e| e.to_string())?;
+        crate::relay::supervisor::RelaySupervisor::start_user_requested(app, state.inner().clone()).await.map_err(|e| e.to_string())?;
+    }
+    window.destroy().map_err(|e| e.to_string())
 }

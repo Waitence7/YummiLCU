@@ -131,6 +131,36 @@ pub(crate) fn subscribe_live_stream() -> broadcast::Receiver<LiveStreamFrame> {
     live_stream_bus().subscribe()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingProfile {
+    prefer_hevc: bool,
+    max_width: u32,
+    max_height: u32,
+    fps: u32,
+    hevc_bitrate: u32,
+    h264_bitrate: u32,
+}
+impl From<crate::relay::runtime_config::Settings> for RecordingProfile {
+    fn from(s: crate::relay::runtime_config::Settings) -> Self {
+        Self {
+            prefer_hevc: s.recording_prefer_hevc,
+            max_width: s.recording_max_width as u32,
+            max_height: s.recording_max_height as u32,
+            fps: s.recording_fps as u32,
+            hevc_bitrate: s.recording_hevc_bitrate as u32,
+            h264_bitrate: s.recording_h264_bitrate as u32,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EncodingProfile {
+    pub codec: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecordingStatus {
@@ -138,6 +168,8 @@ pub(crate) struct RecordingStatus {
     pub recording: bool,
     pub clip_buffer: bool,
     pub recording_path: Option<String>,
+    pub recording_encoding: Option<EncodingProfile>,
+    pub clip_encoding: Option<EncodingProfile>,
     pub buffered_seconds: u64,
     pub last_clip_path: Option<String>,
     pub last_error: Option<String>,
@@ -155,17 +187,80 @@ pub(crate) struct RecordingStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct RecordedEncoding {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+impl From<EncodingProfile> for RecordedEncoding {
+    fn from(p: EncodingProfile) -> Self {
+        Self { codec: p.codec.into(), width: p.width, height: p.height, fps: p.fps, bitrate: p.bitrate }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RecordingSessionMetadata {
     pub schema: String,
     pub game_id: Option<String>,
     pub riot_id: Option<String>,
     pub video_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<RecordedEncoding>,
     pub source: String,
     pub automatic: bool,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
     pub game_clock_offset_ms: i64,
     pub rofl_path: Option<String>,
+}
+
+// The raw encoder buffer expects bottom-up BGRA. Resample full frames with
+// checked row pitch (GPU staging textures may have padded rows).
+#[cfg(any(windows, test))]
+fn resize_bgra_bottom_up(src: &[u8], sw: u32, sh: u32, pitch: usize, dw: u32, dh: u32, dst: &mut Vec<u8>) -> Result<(), String> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || pitch < sw.saturating_mul(4)
+        || src.len() < pitch.saturating_mul(sh - 1).saturating_add(sw.saturating_mul(4)) {
+        return Err("녹화 프레임 픽셀 범위 오류".into());
+    }
+    let row = dw.checked_mul(4).ok_or("녹화 행 크기 오류")?;
+    dst.resize(row.checked_mul(dh).ok_or("녹화 프레임 크기 오류")?, 0);
+    for (y, target) in dst.chunks_exact_mut(row).enumerate() {
+        let sy = (dh - 1 - y) * sh / dh;
+        let source = &src[sy * pitch..sy * pitch + sw * 4];
+        for (x, pixel) in target.chunks_exact_mut(4).enumerate() {
+            let sx = x * sw / dw * 4;
+            pixel.copy_from_slice(&source[sx..sx + 4]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::resize_bgra_bottom_up;
+
+    #[test]
+    fn full_frame_bottom_up_resizing_with_padded_rows() {
+        let mut source = Vec::new();
+        for y in 0..4u8 {
+            for x in 0..4u8 { source.extend_from_slice(&[x, y, 0, 255]); }
+            source.extend_from_slice(&[99; 4]);
+        }
+        let mut output = Vec::new();
+        resize_bgra_bottom_up(&source, 4, 4, 20, 2, 2, &mut output).unwrap();
+        assert_eq!(output, [0, 2, 0, 255, 2, 2, 0, 255, 0, 0, 0, 255, 2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rejects_invalid_stride_and_truncated_frame() {
+        let mut output = Vec::new();
+        assert!(resize_bgra_bottom_up(&[0; 64], 4, 4, 12, 2, 2, &mut output).is_err());
+        assert!(resize_bgra_bottom_up(&[0; 63], 4, 4, 16, 2, 2, &mut output).is_err());
+    }
 }
 
 #[cfg(windows)]
@@ -211,11 +306,9 @@ mod imp {
     use super::{
         live_preview_bus, live_preview_requested, live_stream_bus, live_stream_requested,
         LivePreviewFrame, LiveStreamConfig, LiveStreamFrame, RecordingSessionMetadata,
-        RecordingStatus,
+        RecordingStatus, RecordingProfile, EncodingProfile,
     };
 
-    const VIDEO_BITRATE: u32 = 15_000_000;
-    const VIDEO_FPS: u32 = 60;
     const LIVE_PREVIEW_INTERVAL: Duration = Duration::from_millis(333);
     const LIVE_PREVIEW_MAX_WIDTH: u32 = 960;
     const LIVE_PREVIEW_MAX_HEIGHT: u32 = 540;
@@ -232,51 +325,103 @@ mod imp {
         output_path: PathBuf,
         width: u32,
         height: u32,
+        profile: RecordingProfile,
     }
 
-    fn new_encoder(path: &Path, width: u32, height: u32) -> Result<VideoEncoder, CaptureError> {
-        if width < 2 || height < 2 {
-            return Err(format!("영상 인코더 해상도 오류: {width}x{height}"));
+    // Prefer the selected HEVC profile, then H.264 at the same geometry,
+    // then progressively cheaper H.264 profiles. Clip buffering uses H.264
+    // for compatibility with Windows MediaComposition export.
+    fn encoder_candidates(width: u32, height: u32, profile: RecordingProfile) -> Vec<EncodingProfile> {
+        let dims = |w, h| {
+            let (w, h) = bounded_dimensions(width, height, w, h);
+            ((w & !1).max(2), (h & !1).max(2))
+        };
+        let (w, h) = dims(profile.max_width, profile.max_height);
+        let (sw, sh) = dims(profile.max_width.min(1280), profile.max_height.min(720));
+        let make = |codec, width, height, fps, bitrate| EncodingProfile { codec, width, height, fps, bitrate };
+        let mut candidates = Vec::new();
+        if profile.prefer_hevc {
+            candidates.push(make("hevc", w, h, profile.fps, profile.hevc_bitrate));
         }
-        // H.264 MFT support varies by GPU driver and source resolution.
-        // Try a conservative 30fps profile and a 720p profile before failing.
-        // windows-capture rescales incoming frames to the requested target.
-        let source = (width & !1, height & !1);
-        let smaller = bounded_dimensions(width, height, 1280, 720);
-        let smaller = ((smaller.0 & !1).max(2), (smaller.1 & !1).max(2));
-        let profiles = [
-            (source.0, source.1, VIDEO_FPS, VIDEO_BITRATE),
-            (source.0, source.1, 30, 8_000_000),
-            (smaller.0, smaller.1, 30, 5_000_000),
-            (smaller.0, smaller.1, 24, 3_000_000),
-        ];
-        let mut failures = Vec::new();
-        for (index, &(w, h, fps, bitrate)) in profiles.iter().enumerate() {
-            if profiles[..index].contains(&(w, h, fps, bitrate)) {
-                continue;
+        for candidate in [
+            make("h264", w, h, profile.fps, profile.h264_bitrate),
+            make("h264", w, h, profile.fps.min(30), profile.h264_bitrate.min(5_000_000)),
+            make("h264", sw, sh, profile.fps.min(30), profile.h264_bitrate.min(3_000_000)),
+            make("h264", sw, sh, profile.fps.min(24), profile.h264_bitrate.min(2_000_000)),
+        ] {
+            if !candidates.contains(&candidate) { candidates.push(candidate); }
+        }
+        candidates
+    }
+
+    static HEVC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    struct LocalEncoder {
+        encoder: VideoEncoder,
+        selected: EncodingProfile,
+        last_timestamp: Option<i64>,
+        scratch: Vec<u8>,
+    }
+    impl LocalEncoder {
+        fn new(path: &Path, width: u32, height: u32, profile: RecordingProfile, pinned: Option<EncodingProfile>) -> Result<Self, CaptureError> {
+            if width < 2 || height < 2 {
+                return Err(format!("영상 인코더 해상도 오류: {width}x{height}"));
             }
-            match VideoEncoder::new(
-                VideoSettingsBuilder::new(w, h)
-                    .sub_type(VideoSettingsSubType::H264)
-                    .bitrate(bitrate)
-                    .frame_rate(fps),
-                AudioSettingsBuilder::new().disabled(true),
-                ContainerSettingsBuilder::new(),
-                path,
-            ) {
-                Ok(encoder) => return Ok(encoder),
-                Err(error) => failures.push(format!("{w}x{h}@{fps}fps/{bitrate}bps: {error}")),
+            let profile = RecordingProfile { prefer_hevc: profile.prefer_hevc && !HEVC_FAILED.load(std::sync::atomic::Ordering::Acquire), ..profile };
+            let candidates = pinned.map(|p| vec![p]).unwrap_or_else(|| encoder_candidates(width, height, profile));
+            let mut failures = Vec::new();
+            for p in candidates {
+                let codec = if p.codec == "hevc" { VideoSettingsSubType::HEVC } else { VideoSettingsSubType::H264 };
+                match VideoEncoder::new(
+                    VideoSettingsBuilder::new(p.width, p.height).sub_type(codec).bitrate(p.bitrate).frame_rate(p.fps),
+                    AudioSettingsBuilder::new().disabled(true),
+                    ContainerSettingsBuilder::new(),
+                    path,
+                ) {
+                    Ok(encoder) => return Ok(Self { encoder, selected: p, last_timestamp: None, scratch: Vec::new() }),
+                    Err(error) => failures.push(format!("{} {}x{}@{}fps/{}bps: {error}", p.codec, p.width, p.height, p.fps, p.bitrate)),
+                }
             }
+            if fs::metadata(path).is_ok_and(|info| info.len() == 0) { let _ = fs::remove_file(path); }
+            Err(format!("영상 인코더 시작 실패 source={width}x{height} attempts=[{}]", failures.join(" | ")))
         }
-        // Failed initialization may leave an empty file. Do not remove files
-        // holding user video; clean up only zero-length encoder artifacts.
-        if fs::metadata(path).is_ok_and(|info| info.len() == 0) {
-            let _ = fs::remove_file(path);
+
+        fn send(&mut self, frame: &mut Frame) -> Result<(), CaptureError> {
+            let timestamp = frame.timestamp().map_err(|e| e.to_string())?.Duration;
+            // Preserve source timing; don't enqueue frames faster than the selected FPS.
+            let interval = 10_000_000 / i64::from(self.selected.fps);
+            if self.last_timestamp.is_some_and(|last| timestamp.saturating_sub(last) < interval.saturating_sub(5_000)) {
+                return Ok(());
+            }
+            let p = self.selected;
+            if frame.width() == p.width && frame.height() == p.height {
+                if let Err(error) = self.encoder.send_frame(frame) {
+                    if p.codec == "hevc" { HEVC_FAILED.store(true, std::sync::atomic::Ordering::Release); }
+                    return Err(error.to_string());
+                }
+            } else {
+                // windows-capture 2.0.1 copies/crops mismatched GPU surfaces; it
+                // does NOT scale them. Explicitly resize the whole image.
+                let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
+                let (w, h, pitch) = (buffer.width(), buffer.height(), buffer.row_pitch() as usize);
+                let raw = buffer.as_raw_buffer();
+                super::resize_bgra_bottom_up(raw, w, h, pitch, p.width, p.height, &mut self.scratch)?;
+                if let Err(error) = self.encoder.send_frame_buffer(&self.scratch, timestamp) {
+                    if p.codec == "hevc" { HEVC_FAILED.store(true, std::sync::atomic::Ordering::Release); }
+                    return Err(error.to_string());
+                }
+            }
+            self.last_timestamp = Some(timestamp);
+            Ok(())
         }
-        Err(format!(
-            "영상 인코더 시작 실패 source={width}x{height} codec=H264 color=BGRA8 audio=off attempts=[{}]",
-            failures.join(" | ")
-        ))
+
+        fn finish(self) -> Result<(), CaptureError> {
+            let result = self.encoder.finish().map_err(|e| e.to_string());
+            if result.is_err() && self.selected.codec == "hevc" {
+                HEVC_FAILED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            result
+        }
     }
 
     fn validate_recorded_video(path: &Path) -> Result<u64, CaptureError> {
@@ -330,7 +475,7 @@ mod imp {
     }
 
     struct GeneralCapture {
-        encoder: Option<VideoEncoder>,
+        encoder: Option<LocalEncoder>,
         last_preview_at: Instant,
         preview_sequence: u64,
     }
@@ -495,10 +640,11 @@ mod imp {
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             Ok(Self {
-                encoder: Some(new_encoder(
+                encoder: Some(LocalEncoder::new(
                     &ctx.flags.output_path,
                     ctx.flags.width,
                     ctx.flags.height,
+                    ctx.flags.profile, None,
                 )?),
                 last_preview_at: Instant::now() - LIVE_PREVIEW_INTERVAL,
                 preview_sequence: 0,
@@ -512,7 +658,7 @@ mod imp {
         ) -> Result<(), Self::Error> {
             if let Some(encoder) = self.encoder.as_mut() {
                 encoder
-                    .send_frame(frame)
+                    .send(frame)
                     .map_err(|error| format!("녹화 프레임 인코딩 실패: {error}"))?;
             }
             let preview_bus = live_preview_bus();
@@ -609,13 +755,16 @@ mod imp {
         directory: PathBuf,
         width: u32,
         height: u32,
+        profile: RecordingProfile,
     }
 
     struct RollingCapture {
         directory: PathBuf,
         width: u32,
         height: u32,
-        encoder: Option<VideoEncoder>,
+        profile: RecordingProfile,
+        selected: Option<EncodingProfile>,
+        encoder: Option<LocalEncoder>,
         current_path: PathBuf,
         current_started: Instant,
         next_index: u64,
@@ -631,7 +780,9 @@ mod imp {
         fn start_segment(&mut self) -> Result<(), CaptureError> {
             let path = self.segment_path(self.next_index);
             self.next_index = self.next_index.saturating_add(1);
-            self.encoder = Some(new_encoder(&path, self.width, self.height)?);
+            let encoder = LocalEncoder::new(&path, self.width, self.height, self.profile, self.selected)?;
+            self.selected = Some(encoder.selected);
+            self.encoder = Some(encoder);
             self.current_path = path;
             self.current_started = Instant::now();
             Ok(())
@@ -745,6 +896,8 @@ mod imp {
                 directory: ctx.flags.directory,
                 width: ctx.flags.width,
                 height: ctx.flags.height,
+                profile: RecordingProfile { prefer_hevc: false, ..ctx.flags.profile },
+                selected: None,
                 encoder: None,
                 current_path: PathBuf::new(),
                 current_started: Instant::now(),
@@ -766,7 +919,7 @@ mod imp {
             }
             if let Some(encoder) = self.encoder.as_mut() {
                 encoder
-                    .send_frame(frame)
+                    .send(frame)
                     .map_err(|error| format!("클립 버퍼 프레임 인코딩 실패: {error}"))?;
             }
             Ok(())
@@ -874,6 +1027,8 @@ mod imp {
                 recording: self.general.is_some(),
                 clip_buffer: self.rolling.is_some(),
                 recording_path: self.recording_path.as_ref().map(path_string),
+                recording_encoding: self.general.as_ref().and_then(|control| control.callback().lock().encoder.as_ref().map(|e| e.selected)),
+                clip_encoding: self.rolling.as_ref().and_then(|control| control.callback().lock().selected),
                 buffered_seconds,
                 last_clip_path: self.last_clip_path.as_ref().map(path_string),
                 last_error: self.last_error.clone(),
@@ -1083,6 +1238,7 @@ mod imp {
         monitor: Monitor,
         output_path: PathBuf,
         draw_border: DrawBorderSettings,
+        profile: RecordingProfile,
     ) -> Result<Settings<EncoderFlags, Monitor>, String> {
         let width = monitor
             .width()
@@ -1102,6 +1258,7 @@ mod imp {
                 output_path,
                 width,
                 height,
+                profile,
             },
         ))
     }
@@ -1110,6 +1267,7 @@ mod imp {
         window: Window,
         directory: PathBuf,
         draw_border: DrawBorderSettings,
+        profile: RecordingProfile,
     ) -> Result<Settings<RollingFlags, Window>, String> {
         let width = u32::try_from(
             window
@@ -1135,6 +1293,7 @@ mod imp {
                 directory,
                 width,
                 height,
+                profile,
             },
         ))
     }
@@ -1143,6 +1302,7 @@ mod imp {
         window: Window,
         output_path: PathBuf,
         draw_border: DrawBorderSettings,
+        profile: RecordingProfile,
     ) -> Result<Settings<EncoderFlags, Window>, String> {
         let width = u32::try_from(
             window
@@ -1168,6 +1328,7 @@ mod imp {
                 output_path,
                 width,
                 height,
+                profile,
             },
         ))
     }
@@ -1176,6 +1337,7 @@ mod imp {
         monitor: Monitor,
         directory: PathBuf,
         draw_border: DrawBorderSettings,
+        profile: RecordingProfile,
     ) -> Result<Settings<RollingFlags, Monitor>, String> {
         let width = monitor
             .width()
@@ -1195,6 +1357,7 @@ mod imp {
                 directory,
                 width,
                 height,
+                profile,
             },
         ))
     }
@@ -1305,6 +1468,7 @@ mod imp {
         game_id: Option<String>,
         riot_id: Option<String>,
         game_clock_offset_ms: i64,
+        profile: RecordingProfile,
     ) -> Result<RecordingStatus, String> {
         ensure_capture_supported()?;
         let source = normalized_source(source, if automatic { "leagueWindow" } else { "monitor" })?;
@@ -1330,7 +1494,7 @@ mod imp {
         };
         let draw_border = draw_border_setting(&manager);
         let control = if source == "leagueWindow" {
-            let settings = general_window_settings(league_window()?, path.clone(), draw_border)?;
+            let settings = general_window_settings(league_window()?, path.clone(), draw_border, profile)?;
             GeneralCapture::start_free_threaded(settings)
                 .map_err(|error| format!("일반 녹화 시작 실패: {error}"))?
         } else {
@@ -1338,6 +1502,7 @@ mod imp {
                 monitor_for_general_recording()?,
                 path.clone(),
                 draw_border,
+                profile,
             )?;
             GeneralCapture::start_free_threaded(settings)
                 .map_err(|error| format!("일반 녹화 시작 실패: {error}"))?
@@ -1349,6 +1514,7 @@ mod imp {
             game_id: game_id.clone(),
             riot_id,
             video_path: path_string(&path),
+            encoding: control.callback().lock().encoder.as_ref().map(|e| e.selected.into()),
             source: source.into(),
             automatic,
             started_at_ms,
@@ -1369,14 +1535,15 @@ mod imp {
         Ok(manager.status())
     }
 
-    pub(super) fn start_recording(source: Option<&str>) -> Result<RecordingStatus, String> {
-        start_recording_inner(source, false, None, None, 0)
+    pub(super) fn start_recording(source: Option<&str>, profile: RecordingProfile) -> Result<RecordingStatus, String> {
+        start_recording_inner(source, false, None, None, 0, profile)
     }
 
     pub(super) fn start_auto_game_recording(
         game_id: String,
         riot_id: Option<String>,
         game_clock_offset_ms: i64,
+        profile: RecordingProfile,
     ) -> Result<RecordingStatus, String> {
         start_recording_inner(
             Some("leagueWindow"),
@@ -1384,6 +1551,7 @@ mod imp {
             Some(game_id),
             riot_id,
             game_clock_offset_ms,
+            profile,
         )
     }
 
@@ -1436,7 +1604,7 @@ mod imp {
         stop_recording()
     }
 
-    pub(super) fn start_clip_buffer(source: Option<&str>) -> Result<RecordingStatus, String> {
+    pub(super) fn start_clip_buffer(source: Option<&str>, profile: RecordingProfile) -> Result<RecordingStatus, String> {
         ensure_capture_supported()?;
         let source = normalized_source(source, "leagueWindow")?;
         let mut manager = lock_manager()?;
@@ -1454,6 +1622,7 @@ mod imp {
                 monitor_for_general_recording()?,
                 directory.clone(),
                 draw_border_setting(&manager),
+                profile,
             )?;
             RollingCapture::start_free_threaded(settings)
                 .map_err(|error| format!("클립 버퍼 시작 실패: {error}"))?
@@ -1462,6 +1631,7 @@ mod imp {
                 league_window()?,
                 directory.clone(),
                 draw_border_setting(&manager),
+                profile,
             )?;
             RollingCapture::start_free_threaded(settings)
                 .map_err(|error| format!("클립 버퍼 시작 실패: {error}"))?
@@ -1729,7 +1899,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{LiveStreamConfig, RecordingSessionMetadata, RecordingStatus};
+    use super::{LiveStreamConfig, RecordingSessionMetadata, RecordingStatus, RecordingProfile};
 
     fn unsupported() -> String {
         "녹화 기능은 Windows 10 1903 이상에서 지원됩니다.".into()
@@ -1751,13 +1921,13 @@ mod imp {
     pub(super) fn stop_live_stream_capture() -> Result<(), String> {
         Ok(())
     }
-    pub(super) fn start_recording(_source: Option<&str>) -> Result<RecordingStatus, String> {
+    pub(super) fn start_recording(_source: Option<&str>, _profile: RecordingProfile) -> Result<RecordingStatus, String> {
         Err(unsupported())
     }
     pub(super) fn stop_recording() -> Result<RecordingStatus, String> {
         Err(unsupported())
     }
-    pub(super) fn start_clip_buffer(_source: Option<&str>) -> Result<RecordingStatus, String> {
+    pub(super) fn start_clip_buffer(_source: Option<&str>, _profile: RecordingProfile) -> Result<RecordingStatus, String> {
         Err(unsupported())
     }
     pub(super) fn stop_clip_buffer() -> Result<RecordingStatus, String> {
@@ -1773,6 +1943,7 @@ mod imp {
         _game_id: String,
         _riot_id: Option<String>,
         _game_clock_offset_ms: i64,
+        _profile: RecordingProfile,
     ) -> Result<RecordingStatus, String> {
         Err(unsupported())
     }
@@ -1804,14 +1975,14 @@ pub(crate) fn stop_live_stream_capture() -> Result<(), String> {
 pub(crate) fn status() -> Result<RecordingStatus, String> {
     imp::status()
 }
-pub(crate) fn start_recording(source: Option<&str>) -> Result<RecordingStatus, String> {
-    imp::start_recording(source)
+pub(crate) fn start_recording(source: Option<&str>, profile: RecordingProfile) -> Result<RecordingStatus, String> {
+    imp::start_recording(source, profile)
 }
 pub(crate) fn stop_recording() -> Result<RecordingStatus, String> {
     imp::stop_recording()
 }
-pub(crate) fn start_clip_buffer(source: Option<&str>) -> Result<RecordingStatus, String> {
-    imp::start_clip_buffer(source)
+pub(crate) fn start_clip_buffer(source: Option<&str>, profile: RecordingProfile) -> Result<RecordingStatus, String> {
+    imp::start_clip_buffer(source, profile)
 }
 pub(crate) fn stop_clip_buffer() -> Result<RecordingStatus, String> {
     imp::stop_clip_buffer()
@@ -1826,8 +1997,9 @@ pub(crate) fn start_auto_game_recording(
     game_id: String,
     riot_id: Option<String>,
     game_clock_offset_ms: i64,
+    profile: RecordingProfile,
 ) -> Result<RecordingStatus, String> {
-    imp::start_auto_game_recording(game_id, riot_id, game_clock_offset_ms)
+    imp::start_auto_game_recording(game_id, riot_id, game_clock_offset_ms, profile)
 }
 pub(crate) fn stop_auto_game_recording() -> Result<RecordingStatus, String> {
     imp::stop_auto_game_recording()

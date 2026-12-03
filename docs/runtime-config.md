@@ -1,0 +1,75 @@
+# Agent runtime settings and overlay safety
+
+The authenticated Relay internal endpoint GET /internal/runtime-config returns
+the current revision, document, and defaults. PUT /internal/runtime-config
+accepts an expected_revision and a complete replacement document. Fetch the
+current document first and preserve unrelated entries. Revision mismatch is
+HTTP 409; unknown keys, out-of-range numbers, and incorrect types are rejected.
+Agents with the runtime_config_v1 capability request effective settings every
+60 seconds, and again when the Discord session becomes bound. Guest responses
+do not contain account overrides.
+
+Example (illustrative only; do not apply blindly):
+```json
+{
+  "expected_revision": 0,
+  "document": {
+    "global": {},
+    "channels": {
+      "stable": {"recording_enabled": false, "live_sharing_enabled": false},
+      "beta": {"recording_enabled": true, "auto_recording_enabled": true, "clip_buffer_enabled": true, "live_sharing_enabled": true}
+    },
+    "overlay_safety": {
+      "123456789012345678": "stop"
+    }
+  }
+}
+```
+
+Use "stop" to quarantine a bound Discord account's Yummi overlay. Use
+"request_remove" for the same quarantine plus a local removal recommendation.
+The device releases input blocking and hides the input shield, rejects overlay
+commands, stops Yummi widget processes belonging to the current Windows session,
+and prevents new installs and automatic updates. The local safety marker
+survives a Relay disconnect and Agent restart. A verified bound-account config
+can lift the restriction; guest config cannot lift it. A widget package can
+only be removed after the local user explicitly confirms removal in Agent.
+Other packages, Game Bar itself, certificates, recording files, and the Agent
+session are not removed. Account overrides cannot grant remote commands or
+capture permissions. Removal is never a server-executed shell command.
+
+Recording, auto recording, clip buffer and live sharing are independent
+availability controls; enabling a flag does not bypass user consent or start
+manual capture. Existing user auto-record preferences still determine auto
+recording. Turning capture off stops the affected capture without deleting
+saved recordings. Live owner permission is still required; Relay blocks new
+live grants and leases when disabled. Defaults preserve existing behavior
+until an operator chooses a channel override. Existing builds without the
+capability cannot enforce local overlay or recording flags.
+
+## Recording encoder
+New manual/automatic recordings default to HEVC (H.265) at up to 1920×1080,
+60 fps and 6 Mbps. If encoder creation fails, H.264 at 8 Mbps is tried,
+followed by smaller H.264 profiles. Late HEVC frame/finish errors make
+subsequent recordings use H.264 for the remainder of this Agent process
+without overwriting the failed file. Windows requests hardware acceleration;
+actual hardware availability is machine-dependent. The existing rolling
+clip buffer stays H.264 for MediaComposition compatibility, and live SFU
+remains unchanged. Profiles are pinned per capture (including all rolling
+segments). Remote changes apply to the next capture, not the active file.
+The active recording status and recording session metadata expose the
+selected codec and target settings.
+
+| Key | Default | Allowed |
+|---|---:|---|
+| recording_prefer_hevc | true | boolean |
+| recording_max_width | 1920 | even 640–3840 |
+| recording_max_height | 1080 | even 360–2160 |
+| recording_fps | 60 | 15–60 |
+| recording_hevc_bitrate | 6000000 | 1000000–30000000 |
+| recording_h264_bitrate | 8000000 | 1000000–30000000 |
+
+The capture library crops mismatched DirectX surfaces rather than scaling
+them. When geometry differs, Agent uses an explicit whole-frame BGRA
+resampling path; native-sized frames continue using DirectX. This fallback
+may cost additional CPU and requires Windows performance/orientation testing.

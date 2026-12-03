@@ -1,4 +1,5 @@
 mod dpapi;
+pub(crate) mod login_reminder_stats;
 
 use std::{
     fs,
@@ -90,6 +91,53 @@ fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("YummiAgent")
+}
+
+fn reminder_now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn reminder_marker(name: &str) -> PathBuf { data_dir().join(name) }
+
+pub(crate) fn remember_successful_login() {
+    if let Err(error) = fs::create_dir_all(data_dir()).and_then(|_| fs::write(reminder_marker("had-discord-login.flag"), b"1")) {
+        eprintln!("[login reminder] prior login marker: {error}");
+    }
+}
+pub(crate) fn had_previous_login() -> bool {
+    reminder_marker("had-discord-login.flag").is_file()
+}
+pub(crate) fn reminder_due(interval_hours: u64) -> bool {
+    if auto_login_suppressed() || reminder_marker("login-reminder-opt-out.flag").exists() {
+        return false;
+    }
+    let last = fs::read_to_string(reminder_marker("login-reminder-last.txt"))
+        .ok().and_then(|raw| raw.trim().parse::<u64>().ok()).unwrap_or(0);
+    reminder_now_secs().saturating_sub(last) >= interval_hours.saturating_mul(3600)
+}
+pub(crate) fn mark_reminder_shown() -> std::io::Result<()> {
+    fs::create_dir_all(data_dir())?;
+    fs::write(reminder_marker("login-reminder-last.txt"), reminder_now_secs().to_string())
+}
+pub(crate) fn opt_out_reminder() -> std::io::Result<()> {
+    fs::create_dir_all(data_dir())?;
+    fs::write(reminder_marker("login-reminder-opt-out.flag"), b"1")
+}
+
+pub(crate) fn overlay_safety_marker() -> bool {
+    reminder_marker("overlay-safety-disabled.flag").exists()
+}
+pub(crate) fn save_overlay_safety_marker(disabled: bool) -> std::io::Result<()> {
+    let path = reminder_marker("overlay-safety-disabled.flag");
+    if disabled {
+        fs::create_dir_all(data_dir())?;
+        fs::write(path, b"1")
+    } else {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 fn path() -> PathBuf {

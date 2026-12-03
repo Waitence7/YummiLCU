@@ -36,7 +36,7 @@ function GuideStep({
   );
 }
 
-export function OverlayTab({ releaseChannel }: { releaseChannel: string }) {
+export function OverlayTab({ releaseChannel, tutorialResetEnabled = true, onboardingResetEnabled = true, overlayEnabled = true, removalRequested = false }: { releaseChannel: string; tutorialResetEnabled?: boolean; onboardingResetEnabled?: boolean; overlayEnabled?: boolean; removalRequested?: boolean }) {
   const [status, setStatus] = useState<OverlayInstallStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [installing, setInstalling] = useState(false);
@@ -187,6 +187,21 @@ export function OverlayTab({ releaseChannel }: { releaseChannel: string }) {
 
   const developerToolsVisible = releaseChannel === "beta" || releaseChannel === "dev";
 
+  if (!overlayEnabled) return (
+    <Card title="오버레이 안전 정지">
+      <p role="status" className="text-xs text-slate-700">클릭 차단 문제를 방지하기 위해 Yummi 오버레이가 중지되었습니다. Agent와 내전 연동 기능은 계속 사용할 수 있습니다.</p>
+      {removalRequested && <p className="mt-2 text-xs text-slate-600">오버레이 제거가 권장되었습니다. 제거 여부는 직접 선택할 수 있습니다.</p>}
+      <Button variant="danger" disabled={installing} onClick={() => {
+        if (!window.confirm("이 PC의 Yummi Game Bar 위젯만 제거할까요? 녹화 파일과 Agent는 유지됩니다.")) return;
+        setInstalling(true); setError(null);
+        void api.removeDisabledOverlay().then(setStatus).catch(cause => setError(String(cause))).finally(() => setInstalling(false));
+      }}>{installing ? "제거 중…" : "Yummi 오버레이 제거"}</Button>
+      {status?.installed === false && <p className="text-xs text-slate-600">오버레이 미설치</p>}
+      {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+    </Card>
+  );
+
+
   return (
     <div className="space-y-3">
       <Card
@@ -323,8 +338,9 @@ export function OverlayTab({ releaseChannel }: { releaseChannel: string }) {
         </div>
       </Card>
 
-      {developerToolsVisible && (
+      {developerToolsVisible && (tutorialResetEnabled || onboardingResetEnabled) && (
         <Card title="개발 도구">
+          {tutorialResetEnabled && <>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-3">
             <div className="min-w-0">
               <strong className="block text-[11px] text-amber-900">튜토리얼 상태 초기화</strong>
@@ -344,6 +360,8 @@ export function OverlayTab({ releaseChannel }: { releaseChannel: string }) {
             <p className="mt-2 text-[10px] text-slate-600">{tutorialResetMessage}</p>
           )}
 
+          </>}
+          {onboardingResetEnabled && <>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-3">
             <div className="min-w-0">
               <strong className="block text-[11px] text-rose-900">설치부터 완전 처음으로</strong>
@@ -362,6 +380,7 @@ export function OverlayTab({ releaseChannel }: { releaseChannel: string }) {
           {fullResetMessage && (
             <p className="mt-2 text-[10px] text-slate-600">{fullResetMessage}</p>
           )}
+          </>}
         </Card>
       )}
 

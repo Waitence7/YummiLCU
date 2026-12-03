@@ -86,6 +86,11 @@ export type AgentState = {
   build_id?: string | null;
   git_commit?: string | null;
   downloaded_at?: number | null;
+  runtime_settings?: {
+    beta_overlay_tutorial_reset_enabled: boolean; beta_overlay_onboarding_reset_enabled: boolean;
+    recording_enabled: boolean; auto_recording_enabled: boolean; clip_buffer_enabled: boolean;
+    live_sharing_enabled: boolean; overlay_enabled: boolean; overlay_removal_requested: boolean;
+  };
   config: Config;
 };
 
@@ -103,11 +108,21 @@ export type LiveControlStatus = {
 
 export type RecordingCaptureSource = 'monitor' | 'leagueWindow';
 
+export type RecordingEncoding = {
+  codec: 'hevc' | 'h264';
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+};
+
 export type RecordingStatus = {
   supported: boolean;
   recording: boolean;
   clipBuffer: boolean;
   recordingPath?: string | null;
+  recordingEncoding?: RecordingEncoding | null;
+  clipEncoding?: RecordingEncoding | null;
   bufferedSeconds: number;
   lastClipPath?: string | null;
   lastError?: string | null;

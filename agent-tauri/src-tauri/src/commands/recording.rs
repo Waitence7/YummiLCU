@@ -181,6 +181,8 @@ pub(crate) async fn start_recording(
     state: State<'_, Arc<AppState>>,
     source: Option<String>,
 ) -> Result<RecordingStatus, String> {
+    let _guard = state.command_lock.lock().await;
+    if !state.runtime_settings().recording_enabled { return Err("녹화 기능이 비활성화되었습니다.".into()); }
     // A single click starts both the permission flow and manual recording.
     // Permission is optional: denied/missing borderless capability must not
     // prevent ordinary WGC capture with its default system border.
@@ -221,11 +223,13 @@ pub(crate) async fn start_recording(
             // run_blocking_status already records a structured error.
         }
     }
+    if !state.runtime_settings().recording_enabled { return Err("녹화 기능이 비활성화되었습니다.".into()); }
+    let profile = state.runtime_settings().into();
     let status = run_blocking_status(
         state.inner(),
         "녹화 시작",
         "manual_start_failed",
-        move || recording::start_recording(source.as_deref()),
+        move || recording::start_recording(source.as_deref(), profile),
     )
     .await?;
     sync_recording_overlay_toast(state.inner(), &status);
@@ -252,11 +256,14 @@ pub(crate) async fn start_clip_buffer(
     state: State<'_, Arc<AppState>>,
     source: Option<String>,
 ) -> Result<RecordingStatus, String> {
+    let _guard = state.command_lock.lock().await;
+    let settings = state.runtime_settings();
+    if !settings.recording_enabled || !settings.clip_buffer_enabled { return Err("클립 버퍼 기능이 비활성화되었습니다.".into()); }
     run_blocking_status(
         state.inner(),
         "클립 버퍼 시작",
         "clip_start_failed",
-        move || recording::start_clip_buffer(source.as_deref()),
+        move || recording::start_clip_buffer(source.as_deref(), settings.into()),
     )
     .await
 }

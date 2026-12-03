@@ -199,6 +199,7 @@ namespace YummiGameBarWidget
         private CancellationTokenSource snapshotWebSocketLoopCts;
         private MessageWebSocket snapshotWebSocket;
         private volatile bool snapshotWebSocketConnected;
+        private bool overlaySafetyDisabled;
         private int snapshotWebSocketGeneration;
         private long lastSnapshotWebSocketMessageAtMs;
         private long lastSnapshotWebSocketFailureLogAtMs;
@@ -1107,6 +1108,7 @@ namespace YummiGameBarWidget
 
         private void RefreshRootHitTesting()
         {
+            if (overlaySafetyDisabled) { IsHitTestVisible = false; return; }
             if (widget == null) return;
             // An invisible pinned HUD must never leave a transparent full-screen
             // input surface behind. Keep the Win+G editor interactive.
@@ -1542,6 +1544,16 @@ namespace YummiGameBarWidget
 
         private void Apply(JsonObject json)
         {
+            overlaySafetyDisabled = json.GetNamedBoolean("overlay_safety_disabled", false);
+            if (overlaySafetyDisabled)
+            {
+                IsHitTestVisible = false;
+                Visibility = Visibility.Collapsed;
+                _ = SyncExternalClickTestAsync(false);
+                return;
+            }
+            Visibility = Visibility.Visible;
+
             ApplyTutorialResetRequest(json);
             bool connected = json.GetNamedBoolean("connected", false);
             string phase = SnapshotJson.String(json, "phase", connected ? "Unknown" : "Offline");
@@ -3022,6 +3034,7 @@ namespace YummiGameBarWidget
 
         private async Task SyncExternalClickTestAsync(bool active)
         {
+            if (overlaySafetyDisabled && active) return;
             var now = NowMs();
             if (syncingNativeInput)
             {

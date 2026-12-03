@@ -52,6 +52,7 @@ pub(crate) struct UiState {
     build_id: String,
     git_commit: String,
     downloaded_at: Option<u64>,
+    runtime_settings: crate::relay::runtime_config::Settings,
     config: Config,
 }
 
@@ -88,6 +89,7 @@ impl UiState {
             build_id: installed.build_id,
             git_commit: installed.git_commit,
             downloaded_at: installed_at(),
+            runtime_settings: crate::relay::runtime_config::Settings { overlay_enabled: !crate::session::overlay_safety_marker(), ..Default::default() },
             config,
         }
     }
@@ -138,6 +140,7 @@ pub(crate) struct GameBarToast {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct GameBarSnapshot {
+    pub(crate) overlay_safety_disabled: bool,
     pub(crate) connected: bool,
     pub(crate) riot_id: Option<String>,
     pub(crate) phase: String,
@@ -170,6 +173,7 @@ fn prune_gamebar_voice_chat_messages(snapshot: &mut GameBarSnapshot, now_ms: u64
 impl Default for GameBarSnapshot {
     fn default() -> Self {
         Self {
+            overlay_safety_disabled: false,
             connected: false,
             riot_id: None,
             phase: "Offline".into(),
@@ -206,6 +210,7 @@ pub(crate) struct DiscordPresenceMatchContext {
 
 pub(crate) struct AppState {
     pub(crate) config: RwLock<Config>,
+    pub(crate) runtime_config: StdRwLock<crate::relay::runtime_config::RuntimeConfig>,
     pub(crate) ui: Mutex<UiState>,
     pub(crate) relay: Arc<RelaySupervisor>,
     pub(crate) command_lock: Mutex<()>,
@@ -227,6 +232,17 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    pub(crate) async fn sync_runtime_config_ui(&self, app: &AppHandle) {
+        let mut settings = self.runtime_settings();
+        settings.overlay_enabled &= !crate::gamebar_bridge::overlay_safety_disabled();
+        self.ui.lock().await.runtime_settings = settings;
+        self.emit(app).await;
+    }
+
+    pub(crate) fn runtime_settings(&self) -> crate::relay::runtime_config::Settings {
+        self.runtime_config.read().unwrap_or_else(|e| e.into_inner()).settings
+    }
+
     pub(crate) fn new(config: Config) -> Self {
         let (shutdown, _) = watch::channel(false);
         let (unexpected_errors, _) = broadcast::channel(ERROR_REPORT_QUEUE_CAPACITY);
@@ -240,6 +256,7 @@ impl AppState {
             broadcast::channel(GAMEBAR_SNAPSHOT_UPDATE_QUEUE_CAPACITY);
         Self {
             config: RwLock::new(config.clone()),
+            runtime_config: StdRwLock::new(Default::default()),
             ui: Mutex::new(UiState::new(config)),
             relay: Arc::new(RelaySupervisor::new()),
             command_lock: Mutex::new(()),
@@ -536,6 +553,7 @@ impl AppState {
     }
 
     pub(crate) fn gamebar_snapshot(&self) -> GameBarSnapshot {
+        if crate::gamebar_bridge::overlay_safety_disabled() { return GameBarSnapshot { overlay_safety_disabled: true, ..Default::default() }; }
         if let Ok(mut snapshot) = self.gamebar_snapshot.write() {
             let now = diagnostic_now_ms();
             prune_gamebar_voice_chat_messages(&mut snapshot, now);
