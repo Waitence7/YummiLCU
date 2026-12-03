@@ -505,6 +505,11 @@ function AdvancedCard({
             <option value="beta">beta</option>
             <option value="dev">dev</option>
           </select>
+          {updateChannel === "stable" && config.UpdateChannel !== "stable" && (
+            <p className="mt-1 text-[11px] text-slate-500">
+              안정판을 저장하면 다음 자동 업데이트에서 0.7.x 안정판으로 전환합니다.
+            </p>
+          )}
         </label>
         <div className="flex items-center gap-2">
           <Button
