@@ -660,12 +660,21 @@ enum ApplyUpdateOutcome {
     Blocked(String),
 }
 
+fn resolve_update_window(present: bool, visible: Option<bool>, initial_visible: bool) -> bool {
+    present && visible.unwrap_or(initial_visible)
+}
+
+fn update_restart_args(reopen: bool, launch_id: Uuid) -> String {
+    format!("{} --post-update-launch={launch_id}", if reopen { "" } else { " --background" })
+}
+
 async fn apply_update(
     manifest: UpdateManifest,
     app: &AppHandle,
     state: &AppState,
     config: &Config,
     reopen_window_after_update: bool,
+    manual_beta: bool,
 ) -> AgentResult<ApplyUpdateOutcome> {
     let Some(target_manifest) = manifest.select_tauri() else {
         return Ok(ApplyUpdateOutcome::NoUpdate);
@@ -826,11 +835,23 @@ async fn apply_update(
     persist_release_identity(source_dir, &target_manifest)?;
     let backup_dir = work.join("backup");
     let signature_check = windows_signature_check_cmd(&source, expected_thumbprint.as_deref());
-    let restart_args = if reopen_window_after_update {
-        ""
+    // The download may take minutes. Sample the window immediately before
+    // handing off to the updater, not at the start of the download.
+    let window = app.get_webview_window("main");
+    let visible = window.as_ref().and_then(|w| w.is_visible().ok());
+    let minimized = window.as_ref().and_then(|w| w.is_minimized().ok());
+    let reopen = if manual_beta {
+        reopen_window_after_update
     } else {
-        " --background"
+        resolve_update_window(window.is_some(), visible, reopen_window_after_update)
     };
+    let launch_id = Uuid::new_v4();
+    let restart_args = update_restart_args(reopen, launch_id);
+    let detail = format!(
+        "launch_id={launch_id} main_present={} visible={visible:?} minimized={minimized:?} initial_visible={reopen_window_after_update} expected_visible={reopen} manual_beta={manual_beta}",
+        window.is_some()
+    );
+    state.report_update_diagnostic("install_start", &detail, Some(target_manifest.version.clone())).await;
     let script_text = format!(
         "@echo off\r\n\
          setlocal\r\n\
@@ -1228,7 +1249,7 @@ async fn check_and_apply_update_inner(
                 .await;
         }
     }
-    match apply_update(manifest, app, state, config, reopen_window_after_update).await {
+    match apply_update(manifest, app, state, config, reopen_window_after_update, manual_beta).await {
         Ok(ApplyUpdateOutcome::Installed) => {
             state.log(app, "새 버전을 설치하고 재시작합니다.").await;
             sleep(Duration::from_secs(1)).await;
@@ -1339,6 +1360,17 @@ fn blocks_update_for_gameflow_phase(phase: &str) -> bool {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn automatic_update_uses_latest_window_state() {
+        assert!(resolve_update_window(true, Some(true), false));
+        assert!(!resolve_update_window(true, Some(false), true));
+        assert!(!resolve_update_window(false, None, true));
+        assert!(resolve_update_window(true, None, true));
+        let id = Uuid::nil();
+        assert_eq!(update_restart_args(true, id), format!(" --post-update-launch={id}"));
+        assert_eq!(update_restart_args(false, id), format!(" --background --post-update-launch={id}"));
+    }
 
     #[test]
     fn failed_update_checks_retry_quickly_then_stay_at_five_minutes() {

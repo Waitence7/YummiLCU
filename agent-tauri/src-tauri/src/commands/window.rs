@@ -1410,9 +1410,9 @@ mod tests {
 
 // A separate small WebView is usable even while the main window is in the tray.
 static REMINDER_OPENING: AtomicBool = AtomicBool::new(false);
-pub(crate) fn maybe_show_login_reminder(app: &AppHandle, state: &Arc<AppState>, prior_login: bool) {
+pub(crate) fn maybe_show_login_reminder(app: &AppHandle, state: &Arc<AppState>) {
     let settings = state.runtime_settings();
-    if !prior_login || !settings.login_reminder_enabled
+    if !settings.login_reminder_enabled
         || !session::reminder_due(settings.login_reminder_interval_hours)
         || app.get_webview_window("login-reminder").is_some()
         || REMINDER_OPENING.swap(true, Ordering::AcqRel) { return; }
@@ -1432,9 +1432,14 @@ pub(crate) fn maybe_show_login_reminder(app: &AppHandle, state: &Arc<AppState>, 
                     if state.oauth_pending().await && state.runtime_settings().login_reminder_enabled
                         && !session::auto_login_suppressed() {
                         if window.show().is_ok() {
+                            let _ = window.set_focus();
+                            state.record_flight("login_reminder", "shown").await;
                             if let Err(error) = session::mark_reminder_shown() { eprintln!("[login reminder] cooldown: {error}"); }
                             session::login_reminder_stats::shown();
-                        } else { let _ = window.destroy(); }
+                        } else {
+                            state.record_flight("login_reminder", "show_failed").await;
+                            let _ = window.destroy();
+                        }
                     } else { let _ = window.destroy(); }
                 }
                 Ok(Err(error)) => { state.record_flight("login_reminder", error).await; }
