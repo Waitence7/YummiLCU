@@ -6571,7 +6571,7 @@ dependencies = [
 
 [[package]]
 name = "yummi-lcu-tauri"
-version = "0.8.0"
+version = "0.7.42"
 dependencies = [
  "base64 0.22.1",
  "dirs",
