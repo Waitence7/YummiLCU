@@ -2640,6 +2640,7 @@ async def _deliver_guild_match_live(
     event_id: str | None = None,
     *,
     canonical_out: dict[str, Any] | None = None,
+    relay_received_at_ms: int | None = None,
 ) -> tuple[bool | IngestFailure, bool]:
     """Return (handled, matched). A valid 2xx unmatched response is terminal/handled."""
     api_base = config.tournament_api_base_url()
@@ -2654,7 +2655,9 @@ async def _deliver_guild_match_live(
     }
     try:
         async with http.post(
-            url, headers=headers, json={"rawData": payload, "eventId": event_id}
+            url, headers=headers, json={"rawData": payload, "eventId": event_id,
+                                        **({"relayReceivedAtMs": relay_received_at_ms}
+                                           if relay_received_at_ms is not None else {})}
         ) as res:
             if not 200 <= res.status < 300:
                 detail = await upstream_error_detail(res)
@@ -2963,6 +2966,25 @@ def _live_delta_state_key(discord_id: int, stream_id: str) -> str:
 
 def _live_delta_api_block_key(discord_id: int, stream_id: str) -> str:
     return f"relay:live_delta_api_block:{int(discord_id)}:{stream_id}"
+
+
+async def _first_live_received_at_ms(
+    r: redis.Redis, discord_id: int, event_id: str | None,
+    *, stream_id: str | None = None, seq: int | None = None,
+) -> int:
+    """Server-authored first receipt; retransmissions must not refresh stale evidence."""
+    now_ms = int(time.time() * 1000)
+    if event_id is None and not (stream_id and isinstance(seq, int) and seq > 0):
+        return now_ms
+    identity = event_id or f"{stream_id}:{seq}"
+    key = f"relay:live_event_received:{int(discord_id)}:{identity}"
+    if await r.set(key, str(now_ms), ex=LIVE_DELTA_STATE_TTL_SEC, nx=True):
+        return now_ms
+    existing = await r.get(key)
+    try:
+        return int(existing)
+    except (TypeError, ValueError):
+        return now_ms
 
 
 async def _request_live_delta_resend(
@@ -4744,6 +4766,11 @@ async def _handle_agent_message(
             return
         event_id = _relay_event_id(data)
         r: redis.Redis = websocket.app.state.redis
+        relay_received_at_ms = await _first_live_received_at_ms(
+            r, discord_id, event_id,
+            stream_id=payload.get("stream_id") if payload.get("format") == "live-delta-v1" and isinstance(payload.get("stream_id"), str) else None,
+            seq=payload.get("seq") if type(payload.get("seq")) is int else None,
+        )
         if await already_quarantined(r, conn, discord_id, "live_game_update", event_id):
             stream_id = payload.get("stream_id")
             if payload.get("format") == "live-delta-v1" and isinstance(stream_id, str):
@@ -4818,6 +4845,24 @@ async def _handle_agent_message(
         full_state = prepared.get("state")
         if not isinstance(full_state, dict):
             return
+        # An Agent may not supply the trusted Relay receipt field.
+        full_state = {k: v for k, v in full_state.items() if k != "relay_received_at_ms"}
+        try:
+            captured_ms = int(full_state.get("captured_at_ms"))
+        except (ValueError, TypeError, OverflowError):
+            captured_ms = 0
+        if captured_ms > 0:
+            # This includes the network delay; it is an observation, not a
+            # precise NTP offset. Throttle diagnostics per Agent.
+            observed_delta_ms = captured_ms - relay_received_at_ms
+            if abs(observed_delta_ms) >= 5_000 and await r.set(
+                f"relay:clock_delta_log:{int(discord_id)}", "1", ex=300, nx=True
+            ):
+                logger.warning(
+                    "Agent↔Relay 시간 차이 감지 discord_id=%s delta_ms=%s "
+                    "agent_captured_at_ms=%s relay_received_at_ms=%s",
+                    discord_id, observed_delta_ms, captured_ms, relay_received_at_ms,
+                )
 
         replay = _is_replay_live_game(full_state)
         unknown = _is_unverified_live_spectator(full_state)
@@ -4841,6 +4886,7 @@ async def _handle_agent_message(
             full_state,
             event_id,
             canonical_out=canonical,
+            relay_received_at_ms=relay_received_at_ms,
         )
         if not handled:
             quarantined = await finish_failure(r, conn, discord_id, "live_game_update", event_id,
@@ -4899,7 +4945,9 @@ async def _handle_agent_message(
             live_player_count=len(players) if isinstance(players, list) else 0,
         )
         # Web returned canonical display after persisting the source snapshot.
-        await conn.forward_live_game_update(discord_id, full_state, canonical=canonical or None)
+        # Keep Agent capture and authoritative Relay receipt separate for Bot voice discovery.
+        bot_live_state = {**full_state, "relay_received_at_ms": relay_received_at_ms}
+        await conn.forward_live_game_update(discord_id, bot_live_state, canonical=canonical or None)
         _enqueue_tournament_broadcast_lcu(
             websocket.app, discord_id, "live_game", full_state
         )
