@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from relay.app import _deliver_guild_match_live, _forward_guild_match_live
+from relay.app import _deliver_guild_match_live, _forward_guild_match_live, _first_live_received_at_ms
 
 
 class _Response:
@@ -23,9 +23,11 @@ class _Http:
     def __init__(self, response: _Response) -> None:
         self.response = response
         self.posts = 0
+        self.bodies = []
 
     def post(self, *args, **kwargs) -> _Response:
         self.posts += 1
+        self.bodies.append(kwargs.get("json"))
         return self.response
 
 
@@ -42,6 +44,37 @@ class _FailingHttp:
 
 
 class GuildMatchLiveIngestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_relay_receipt_is_preserved_across_retries(self) -> None:
+        from relay.test_live_delta import _Redis
+        r = _Redis()
+        with patch("relay.app.time.time", return_value=100.001):
+            first = await _first_live_received_at_ms(r, 42, "event-1")
+        with patch("relay.app.time.time", return_value=125.002):
+            retried = await _first_live_received_at_ms(r, 42, "event-1")
+            other = await _first_live_received_at_ms(r, 42, "event-2")
+        self.assertEqual(first, 100_001)
+        self.assertEqual(retried, first)
+        self.assertEqual(other, 125_002)
+        with patch("relay.app.time.time", return_value=200.001):
+            streamed = await _first_live_received_at_ms(r, 42, None, stream_id="stream", seq=2)
+        with patch("relay.app.time.time", return_value=220.001):
+            retried_stream = await _first_live_received_at_ms(r, 42, None, stream_id="stream", seq=2)
+            next_stream = await _first_live_received_at_ms(r, 42, None, stream_id="stream", seq=3)
+        self.assertEqual(streamed, 200_001)
+        self.assertEqual(retried_stream, streamed)
+        self.assertEqual(next_stream, 220_001)
+
+    async def test_server_receipt_is_forwarded_outside_agent_payload(self) -> None:
+        http = _Http(_Response(200, {"matched": False, "reason": "no_active_match"}))
+        with (
+            patch("relay.app.config.tournament_api_base_url", return_value="http://api"),
+            patch("relay.app.config.tournament_bot_internal_token", return_value="token"),
+        ):
+            await _deliver_guild_match_live(http, 42, {"captured_at_ms": 105_000},
+                                            "event-1", relay_received_at_ms=100_000)
+        self.assertEqual(http.bodies[0]["relayReceivedAtMs"], 100_000)
+        self.assertEqual(http.bodies[0]["rawData"], {"captured_at_ms": 105_000})
+
     async def test_http_200_matched_false_is_not_reported_as_success(self) -> None:
         http = _Http(_Response(200, {"matched": False, "reason": "no_active_match"}))
         with (
