@@ -93,7 +93,8 @@ mod imp {
 
     fn allowed_origin(origin: Option<&str>) -> Option<&str> {
         let origin = origin?.trim();
-        let allowed = origin == "https://yummi.duckdns.org"
+        let allowed = origin == "https://yummi.gg"
+            || origin == "https://yummi.duckdns.org"
             || origin == "tauri://localhost"
             || origin == "http://tauri.localhost"
             || origin == "https://tauri.localhost"
@@ -427,6 +428,21 @@ mod imp {
                 break;
             }
             remaining = remaining.saturating_sub(read as u64);
+        }
+    }
+    #[cfg(test)]
+    mod domain_origin_tests {
+        use super::allowed_origin;
+
+        #[test]
+        fn recording_bridge_accepts_both_official_https_origins() {
+            assert_eq!(allowed_origin(Some("https://yummi.gg")), Some("https://yummi.gg"));
+            assert_eq!(
+                allowed_origin(Some("https://yummi.duckdns.org")),
+                Some("https://yummi.duckdns.org")
+            );
+            assert!(allowed_origin(Some("https://attacker.example")).is_none());
+            assert!(allowed_origin(Some("http://yummi.gg")).is_none());
         }
     }
 }

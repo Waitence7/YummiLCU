@@ -20,7 +20,7 @@ use crate::{
 };
 
 const AUTH_FIELD: &str = "__yummi_auth";
-const COMMAND_KEY_URL: &str = "https://yummi.duckdns.org/api/public/lcu-command-key";
+const COMMAND_KEY_URL: &str = "https://yummi.gg/api/public/lcu-command-key";
 const COMMAND_SIGNATURE_CONTEXT: &[u8] = b"YUMMI-LCU-COMMAND-V1\n";
 const MAX_KEY_RESPONSE_BYTES: usize = 8 * 1024;
 const KEY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -198,7 +198,7 @@ async fn fetch_key() -> AgentResult<CachedKey> {
     let url = Url::parse(COMMAND_KEY_URL)
         .map_err(|error| AgentError::Relay(format!("LCU command key URL 오류: {error}")))?;
     if url.scheme() != "https"
-        || url.host_str() != Some("yummi.duckdns.org")
+        || url.host_str() != Some("yummi.gg")
         || url.path() != "/api/public/lcu-command-key"
     {
         return Err(AgentError::Relay("LCU command key URL 검증 실패".into()));
@@ -369,6 +369,14 @@ pub(crate) async fn verify_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_key_endpoint_uses_canonical_https_origin() {
+        let url = Url::parse(COMMAND_KEY_URL).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("yummi.gg"));
+        assert_eq!(url.path(), "/api/public/lcu-command-key");
+    }
 
     #[test]
     fn canonical_command_json_sorts_keys_and_rejects_floats() {

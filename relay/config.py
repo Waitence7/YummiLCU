@@ -42,6 +42,7 @@ def relay_port() -> int:
     return int(_env("RELAY_PORT", "8790"))
 
 
+# Production uses yummi.gg; old clients still reach this Relay on DuckDNS.
 def relay_public_base_url() -> str:
     base = _env("RELAY_PUBLIC_BASE_URL")
     if not base:
