@@ -72,7 +72,10 @@ function signPayload(payload, privateKeyPem) {
 const args = readArgs(process.argv.slice(2));
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestPath = path.resolve(args.out ?? path.join(root, "agent-version.json"));
-const publicUrl = (args["public-url"] ?? process.env.AGENT_PUBLIC_URL ?? "https://yummi.gg").replace(/\/+$/, "");
+// Signed manifests must keep the legacy download host while installed older
+// Agents reject other hosts. New Agents accept both official hosts, and UI links
+// can already use yummi.gg. Override only when all deployed updaters support it.
+const publicUrl = (args["public-url"] ?? process.env.AGENT_PUBLIC_URL ?? "https://yummi.duckdns.org").replace(/\/+$/, "");
 const zipPath = path.resolve(args.zip ?? "");
 const exePath = path.resolve(args.exe ?? "");
 const version =

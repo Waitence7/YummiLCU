@@ -8,6 +8,7 @@ on:
       - "!agent-tauri/gamebar-widget/**"
       - ".github/workflows/build-tauri-agent.yml"
       - "scripts/publish-agent-release.sh"
+      - "scripts/sync-tauri-agent-version.mjs"
   workflow_dispatch:
     inputs:
       version:
