@@ -35,7 +35,7 @@ const DISCORD_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(250);
 const DISCORD_STARTUP_RETRY_ATTEMPTS: usize = 16;
 const DISCORD_STARTING_ERROR: &str = "Discord IPC connection is starting";
 const LIVE_GAME_ENDPOINT: &str = "/liveclientdata/allgamedata";
-const DOWNLOAD_URL: &str = "https://yummi.duckdns.org/download";
+const DOWNLOAD_URL: &str = "https://yummi.gg/download";
 const YUMMI_ICON_URL: &str = "https://raw.githubusercontent.com/Waitence7/YummiLCU/main/agent-tauri/src-tauri/icons/yummibot-desktop.png";
 const CHAMPION_ICON_URL_PREFIX: &str = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-icons";
 const JOIN_SECRET_PREFIX: &str = "yummi:lobby:v1:";
@@ -1211,7 +1211,7 @@ fn guild_match_join_url(context: &DiscordPresenceMatchContext) -> Option<String>
         return None;
     }
 
-    let mut url = url::Url::parse("https://yummi.duckdns.org/").ok()?;
+    let mut url = url::Url::parse("https://yummi.gg/").ok()?;
     {
         let mut segments = url.path_segments_mut().ok()?;
         segments.push("guilds");
@@ -1872,7 +1872,7 @@ mod tests {
         });
         assert_eq!(
             url.as_deref(),
-            Some("https://yummi.duckdns.org/guilds/123456789/m/ABCDE")
+            Some("https://yummi.gg/guilds/123456789/m/ABCDE")
         );
     }
 

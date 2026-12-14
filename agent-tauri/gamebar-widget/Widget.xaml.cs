@@ -4347,7 +4347,7 @@ namespace YummiGameBarWidget
             youtubeReady = false;
             youtubePlaying = false;
             SetYoutubeInlineState(true, "YouTube 영상을 불러오는 중…");
-            youtubePendingPlayerUrl = "https://yummi.duckdns.org/gamebar/youtube-player.html?v=" +
+            youtubePendingPlayerUrl = "https://yummi.gg/gamebar/youtube-player.html?v=" +
                 Uri.EscapeDataString(videoId) + "&volume=" + ((int)Math.Round(youtubeVolume)).ToString();
 
             if (await EnsureYoutubeWebView2Async())

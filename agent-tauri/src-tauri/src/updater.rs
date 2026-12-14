@@ -77,11 +77,12 @@ const MAX_UPDATE_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4_096;
-const OFFICIAL_UPDATE_HOST: &str = "yummi.duckdns.org";
+const OFFICIAL_UPDATE_HOST: &str = "yummi.gg";
+const LEGACY_UPDATE_HOST: &str = "yummi.duckdns.org";
 const BETA_UPDATE_MANIFEST_URL: &str =
-    "https://yummi.duckdns.org/agent/releases/tauri/beta/version.json";
+    "https://yummi.gg/agent/releases/tauri/beta/version.json";
 const BETA_INSTALLER_URL: &str =
-    "https://yummi.duckdns.org/agent/releases/tauri/beta/latest-setup.exe";
+    "https://yummi.gg/agent/releases/tauri/beta/latest-setup.exe";
 const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const AUTO_UPDATE_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const AUTO_UPDATE_RETRY_DELAYS: [Duration; 5] = [
@@ -470,7 +471,8 @@ fn validate_update_download_url(url: &Url) -> AgentResult<()> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || url.host_str() != Some(OFFICIAL_UPDATE_HOST)
+        || (url.host_str() != Some(OFFICIAL_UPDATE_HOST)
+            && url.host_str() != Some(LEGACY_UPDATE_HOST))
         || !url.path().starts_with("/agent/")
     {
         return Err(AgentError::Update(
@@ -1462,7 +1464,7 @@ mod tests {
             "version": "0.6.9",
             "channel": "stable",
             "rolloutPercent": 100,
-            "url": "https://yummi.duckdns.org/agent/releases/tauri/tauri-0.6.9.zip",
+            "url": "https://yummi.gg/agent/releases/tauri/tauri-0.6.9.zip",
             "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "executable": "yummi-lcu-tauri.exe"
         });
@@ -1735,6 +1737,11 @@ mod tests {
     #[test]
     fn update_downloads_are_limited_to_public_agent_host() {
         assert!(validate_update_download_url(
+            &Url::parse("https://yummi.gg/agent/releases/tauri/tauri-0.6.9.zip").unwrap()
+        )
+        .is_ok());
+        // Signed release manifests from older deployments can still use DuckDNS.
+        assert!(validate_update_download_url(
             &Url::parse("https://yummi.duckdns.org/agent/releases/tauri/tauri-0.6.9.zip").unwrap()
         )
         .is_ok());
@@ -1743,7 +1750,7 @@ mod tests {
         )
         .is_err());
         assert!(validate_update_download_url(
-            &Url::parse("https://yummi.duckdns.org/other/tauri.zip").unwrap()
+            &Url::parse("https://yummi.gg/other/tauri.zip").unwrap()
         )
         .is_err());
     }

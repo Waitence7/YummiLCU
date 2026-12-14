@@ -14,11 +14,11 @@ use crate::{
     error::{AgentError, AgentResult},
 };
 
-const STABLE_UPDATE_MANIFEST_URL: &str = "https://yummi.duckdns.org/agent/version.json";
+const STABLE_UPDATE_MANIFEST_URL: &str = "https://yummi.gg/agent/version.json";
 const BETA_UPDATE_MANIFEST_URL: &str =
-    "https://yummi.duckdns.org/agent/releases/tauri/beta/version.json";
+    "https://yummi.gg/agent/releases/tauri/beta/version.json";
 const DEV_UPDATE_MANIFEST_URL: &str =
-    "https://yummi.duckdns.org/agent/releases/tauri/dev/version.json";
+    "https://yummi.gg/agent/releases/tauri/dev/version.json";
 const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 
 fn embedded_release_channel() -> &'static str {
@@ -84,7 +84,7 @@ impl Default for Config {
         let update_channel = embedded_release_channel();
         Self {
             config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
-            relay_public_base_url: "https://yummi.duckdns.org".into(),
+            relay_public_base_url: "https://yummi.gg".into(),
             auth_poll_interval_ms: 1500,
             lockfile_path: None,
             prevent_queue_after_dodge: true,

@@ -258,7 +258,7 @@ export async function mockInvoke<T>(
         buildId: "20260825.32",
         commit: "preview",
         installerUrl:
-          "https://yummi.duckdns.org/agent/releases/tauri/beta/latest-setup.exe",
+          "https://yummi.gg/agent/releases/tauri/beta/latest-setup.exe",
       } as T;
     }
     case "open_beta_download": {
@@ -302,7 +302,7 @@ export async function mockInvoke<T>(
         enabled,
         profile,
         fps,
-        shareUrl: enabled ? "https://yummi.duckdns.org/lcu/live/share/mock-live-token" : null,
+        shareUrl: enabled ? "https://yummi.gg/lcu/live/share/mock-live-token" : null,
         expiresAt: enabled ? Math.floor(Date.now() / 1000) + 86400 : null,
       };
       return structuredClone(liveControlStatus) as T;

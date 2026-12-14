@@ -58,6 +58,12 @@ if [ "$github_release_available" = true ]; then
   fi
 fi
 
+# Public downloads use yummi.gg. Authenticated binary uploads remain direct to
+# the legacy origin to avoid Cloudflare body-size/WAF differences during migration.
+public_origin="${AGENT_PUBLIC_URL:-https://yummi.gg}"
+public_origin="${public_origin%/}"
+deploy_origin="${AGENT_DEPLOY_BASE_URL:-https://yummi.duckdns.org}"
+deploy_origin="${deploy_origin%/}"
 route_channel=""
 if [ "$RELEASE_CHANNEL" != "stable" ]; then route_channel="/$RELEASE_CHANNEL"; fi
 
@@ -66,27 +72,27 @@ curl --fail-with-body --silent --show-error --retry 3 \
   -H "Authorization: Bearer $AGENT_DEPLOY_TOKEN" \
   -H "Content-Type: application/json" \
   --data-binary "@$manifest" \
-  "https://yummi.duckdns.org/agent-deploy/manifest${route_channel}"
+  "${deploy_origin}/agent-deploy/manifest${route_channel}"
 
 curl --fail-with-body --silent --show-error --retry 3 \
   -X PUT \
   -H "Authorization: Bearer $AGENT_DEPLOY_TOKEN" \
   -H "Content-Type: application/octet-stream" \
   --data-binary "@$installer" \
-  "https://yummi.duckdns.org/agent-deploy/installer${route_channel}/${version}"
+  "${deploy_origin}/agent-deploy/installer${route_channel}/${version}"
 
 curl --fail-with-body --silent --show-error --retry 3 \
   -X PUT \
   -H "Authorization: Bearer $AGENT_DEPLOY_TOKEN" \
   -H "Content-Type: application/zip" \
   --data-binary "@$archive" \
-  "https://yummi.duckdns.org/agent-deploy/archive${route_channel}/${version}"
+  "${deploy_origin}/agent-deploy/archive${route_channel}/${version}"
 
 if [ "$RELEASE_CHANNEL" = "stable" ]; then
-  manifest_url="https://yummi.duckdns.org/agent/version.json"
+  manifest_url="${public_origin}/agent/version.json"
   release_subdir=""
 else
-  manifest_url="https://yummi.duckdns.org/agent/releases/tauri/${RELEASE_CHANNEL}/version.json"
+  manifest_url="${public_origin}/agent/releases/tauri/${RELEASE_CHANNEL}/version.json"
   release_subdir="/${RELEASE_CHANNEL}"
 fi
 public_manifest="$(curl --fail --silent --show-error --retry 3 "$manifest_url")"
@@ -98,8 +104,8 @@ jq -e \
   '.tauri.version == $version and .version == $version and .tauri.channel == $channel and .tauri.releaseLabel == $release_label and .tauri.buildId == $build_id' \
   <<<"$public_manifest" >/dev/null
 curl --fail --silent --show-error --retry 3 --head \
-  "https://yummi.duckdns.org/agent/releases/tauri${release_subdir}/tauri-${version}.zip" >/dev/null
+  "${public_origin}/agent/releases/tauri${release_subdir}/tauri-${version}.zip" >/dev/null
 curl --fail --silent --show-error --retry 3 --head \
-  "https://yummi.duckdns.org/agent/releases/tauri${release_subdir}/latest-setup.exe" >/dev/null
+  "${public_origin}/agent/releases/tauri${release_subdir}/latest-setup.exe" >/dev/null
 
 echo "Published ${RELEASE_LABEL} build ${build_id} (${manifest_commit})"
