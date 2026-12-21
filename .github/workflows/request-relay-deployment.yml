@@ -1,0 +1,25 @@
+name: Request Relay deployment after main push
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-slim
+    steps:
+      - name: Send the Relay source SHA
+        env:
+          GH_TOKEN: ${{ secrets.YUMMI_AUTOMATION_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::YUMMI_AUTOMATION_TOKEN is not configured"
+            exit 1
+          fi
+          gh api repos/YummiLabs/Yummi/dispatches \
+            --method POST \
+            -f event_type=yummi-lcu-updated \
+            -f "client_payload[sha]=$GITHUB_SHA"
