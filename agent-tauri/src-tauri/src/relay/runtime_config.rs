@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+fn enabled_by_default() -> bool { true }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
@@ -8,6 +10,12 @@ pub(crate) struct Settings {
     pub health_snapshot_enabled: bool,
     pub diagnostic_log_sync_enabled: bool,
     pub update_diagnostics_enabled: bool,
+    #[serde(default = "enabled_by_default")]
+    pub auto_update_enabled: bool,
+    #[serde(default = "enabled_by_default")]
+    pub downgrade_protection_enabled: bool,
+    #[serde(default = "enabled_by_default")]
+    pub legacy_stable_migration_enabled: bool,
     pub login_reminder_enabled: bool,
     pub login_reminder_interval_hours: u64,
     pub beta_overlay_tutorial_reset_enabled: bool,
@@ -68,6 +76,7 @@ impl Default for Settings {
         Self { lcu_recovery_poll_secs: 8, reconnect_max_secs: 30,
             health_snapshot_enabled: true, diagnostic_log_sync_enabled: true,
             update_diagnostics_enabled: true, login_reminder_enabled: true,
+            auto_update_enabled: true, downgrade_protection_enabled: true, legacy_stable_migration_enabled: true,
             login_reminder_interval_hours: 24,
             beta_overlay_tutorial_reset_enabled: true,
             beta_overlay_onboarding_reset_enabled: true,
@@ -165,6 +174,7 @@ impl Settings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RuntimeConfig {
     pub revision: u64,
+    pub(crate) received: bool,
     pub settings: Settings,
 }
 impl RuntimeConfig {
@@ -184,7 +194,7 @@ impl RuntimeConfig {
             || !(1_000_000..=30_000_000).contains(&settings.recording_h264_bitrate) {
             return false;
         }
-        *self = Self { revision, settings };
+        *self = Self { revision, settings, received: true };
         true
     }
 }
@@ -204,6 +214,29 @@ mod tests {
         assert!(!config.settings.beta_overlay_tutorial_reset_enabled);
         assert!(config.settings.beta_overlay_onboarding_reset_enabled);
     }
+    #[test]
+    fn old_relay_defaults_and_new_policy_are_compatible() {
+        let mut state = RuntimeConfig::default();
+        assert!(!state.received);
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in ["auto_update_enabled", "downgrade_protection_enabled", "legacy_stable_migration_enabled"] {
+            obj.remove(key);
+        }
+        assert!(state.apply(1, 0, &value));
+        assert!(state.received);
+        assert!(state.settings.auto_update_enabled);
+        assert!(state.settings.downgrade_protection_enabled);
+        assert!(state.settings.legacy_stable_migration_enabled);
+        value["auto_update_enabled"] = false.into();
+        value["downgrade_protection_enabled"] = false.into();
+        value["legacy_stable_migration_enabled"] = false.into();
+        assert!(state.apply(1, 1, &value));
+        assert!(!state.settings.auto_update_enabled);
+        assert!(!state.settings.downgrade_protection_enabled);
+        assert!(!state.settings.legacy_stable_migration_enabled);
+    }
+
     #[test]
     fn rejects_invalid_or_stale_config_without_mutating() {
         let mut state = RuntimeConfig::default();

@@ -38,6 +38,9 @@ const LIVE_GAME_EVENTS: &str = "/liveclientdata/eventdata";
 const LCU_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LCU_SOCKET_RETRY_DELAY: Duration = Duration::from_secs(5);
 const LIVE_GAME_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const LIVE_GAME_HEARTBEAT_MS: u64 = 10_000;
+const LIVE_GAME_PAUSE_CONFIRM: Duration = Duration::from_secs(3);
+const LIVE_GAME_PAUSE_MAX_SAMPLE_GAP: Duration = Duration::from_secs(4);
 const GAMEFLOW_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(8);
 const LOCKFILE_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const RECENT_MATCH_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,6 +69,7 @@ pub(crate) struct LcuEventPoller {
     participant: Option<String>,
     live_game: Option<String>,
     live_game_state: Option<Value>,
+    live_clock: LiveGameClock,
     live_stream_id: Option<String>,
     live_seq: u64,
     live_respawn_samples: HashMap<String, u8>,
@@ -106,6 +110,8 @@ pub(crate) struct LcuEventPoller {
     live_game_id: Option<String>,
     authoritative_game_id: Option<String>,
     custom_game_id: Option<String>,
+    // Unsubscribed custom matches only need one complete roster per game.
+    custom_discovery_sampled_game_id: Option<String>,
     custom_active_riot_id: Option<String>,
     connection_identity: Option<LcuIdentity>,
     connection_generation: u64,
@@ -266,6 +272,7 @@ impl LcuEventPoller {
             if !enabled {
                 self.live_game = None;
                 self.live_game_state = None;
+                self.live_clock = LiveGameClock::default();
                 self.live_stream_id = None;
                 self.live_seq = 0;
                 self.live_game_id = None;
@@ -277,8 +284,12 @@ impl LcuEventPoller {
     pub(crate) fn force_live_game_resync(&mut self) {
         self.live_game = None;
         self.live_game_state = None;
+        self.live_clock = LiveGameClock::default();
         self.live_stream_id = None;
         self.live_seq = 0;
+        // On a Relay restart the initial one-shot frame may have been lost.
+        // Re-arm it only on explicit resync or a new authenticated session.
+        self.custom_discovery_sampled_game_id = None;
         self.live_respawn_samples.clear();
         self.last_live_game_poll = None;
     }
@@ -814,7 +825,14 @@ impl LcuEventPoller {
         // Live Client Data is independent of the League Client lockfile. This is
         // especially important for spectators and PC cafes where LCU discovery or
         // gameflow may be unavailable while the local game API is still running.
-        if self.live_game_polling.unwrap_or(true) || self.custom_game_id.is_some() {
+        // One verified roster is sufficient for voice-guild discovery. Retry until
+        // the first complete snapshot, but keep continuous polling for explicitly
+        // subscribed live-game panels and stats.
+        if should_collect_live_game(
+            self.live_game_polling,
+            self.custom_game_id.as_deref(),
+            self.custom_discovery_sampled_game_id.as_deref(),
+        ) {
             let should_poll = self
                 .last_live_game_poll
                 .is_none_or(|last| last.elapsed() >= LIVE_GAME_POLL_INTERVAL);
@@ -870,6 +888,7 @@ impl LcuEventPoller {
                                 self.report_watch_unknown("live_game", watch_phase.as_deref(), &mut events);
                                 self.live_game = None;
                                 self.live_game_state = None;
+                                self.live_clock = LiveGameClock::default();
                                 self.live_stream_id = None;
                                 self.live_seq = 0;
                                 self.live_game_id = None;
@@ -914,6 +933,7 @@ impl LcuEventPoller {
                                     if self.live_game_id.as_deref() != Some(game_id.as_str()) {
                                         self.live_game = None;
                                         self.live_game_state = None;
+                                        self.live_clock = LiveGameClock::default();
                                         self.live_stream_id = None;
                                         self.live_seq = 0;
                                         self.live_respawn_samples.clear();
@@ -928,7 +948,17 @@ impl LcuEventPoller {
                                                 .and_then(Value::as_array)
                                                 .map_or(0, Vec::len),
                                         ));
-                                        self.live_game_id = Some(game_id);
+                                        self.live_game_id = Some(game_id.clone());
+                                    }
+                                    let discovery_complete = custom_discovery
+                                        && valid_custom_discovery_roster(&payload);
+                                    if !partial && game_id != "unknown" {
+                                        let game_time = payload.pointer("/game/time_seconds").and_then(Value::as_f64);
+                                        if let Some(paused) = self.live_clock.observe(&game_id, game_time, Instant::now()) {
+                                            payload["game_paused"] = Value::Bool(paused);
+                                        }
+                                    } else {
+                                        self.live_clock = LiveGameClock::default();
                                     }
                                     push_live_game_changed(
                                         &mut self.live_game,
@@ -940,11 +970,15 @@ impl LcuEventPoller {
                                         payload,
                                         &mut events,
                                     );
+                                    if discovery_complete {
+                                        self.custom_discovery_sampled_game_id = Some(game_id);
+                                    }
                                 }
                             }
                         } else {
                             self.live_game = None;
                             self.live_game_state = None;
+                            self.live_clock = LiveGameClock::default();
                             self.live_stream_id = None;
                             self.live_seq = 0;
                             self.live_respawn_samples.clear();
@@ -959,6 +993,7 @@ impl LcuEventPoller {
                         self.live_game_id = None;
                         self.live_game = None;
                         self.live_game_state = None;
+                        self.live_clock = LiveGameClock::default();
                         self.live_stream_id = None;
                         self.live_seq = 0;
                     }
@@ -1071,6 +1106,7 @@ impl LcuEventPoller {
             self.report_watch_unknown("gameflow", watch_phase.as_deref(), &mut events);
             self.live_game = None;
             self.live_game_state = None;
+            self.live_clock = LiveGameClock::default();
             self.live_stream_id = None;
             self.live_seq = 0;
             self.live_game_id = None;
@@ -1114,7 +1150,10 @@ impl LcuEventPoller {
             &mut self.gameflow,
             &mut self.last_gameflow_emit,
             phase.clone(),
-            json!({"phase": phase, "lcu_ready": true}),
+            json!({
+                "phase": phase, "lcu_ready": true,
+                "game_id": self.authoritative_game_id.as_deref(),
+            }),
             &mut events,
         );
         let entering_game_identity_phase =
@@ -2285,6 +2324,42 @@ fn live_game_delta_frame(
     })
 }
 
+// Pause is evidence from consecutive successful local Live Client reads,
+// never inferred from a missing WebSocket packet or from a disconnected Agent.
+#[derive(Default)]
+struct LiveGameClock {
+    game_id: Option<String>,
+    clock: Option<f64>,
+    last_sample: Option<Instant>,
+    stationary_since: Option<Instant>,
+}
+
+impl LiveGameClock {
+    fn observe(&mut self, game_id: &str, clock: Option<f64>, now: Instant) -> Option<bool> {
+        let Some(clock) = clock.filter(|clock| clock.is_finite() && *clock >= 0.0) else {
+            *self = Self::default();
+            return None;
+        };
+        let continuous = self.game_id.as_deref() == Some(game_id)
+            && self.last_sample.is_some_and(|last| now.saturating_duration_since(last) <= LIVE_GAME_PAUSE_MAX_SAMPLE_GAP);
+        if !continuous || self.clock.is_none_or(|previous| (clock - previous).abs() > 0.05) {
+            self.stationary_since = Some(now);
+            self.clock = Some(clock);
+        }
+        self.game_id = Some(game_id.to_owned());
+        self.last_sample = Some(now);
+        Some(continuous && self.stationary_since.is_some_and(|since| now.saturating_duration_since(since) >= LIVE_GAME_PAUSE_CONFIRM))
+    }
+}
+
+fn live_game_heartbeat_due(previous: Option<&Value>, next: &Value) -> bool {
+    let Some(previous_ms) = previous.and_then(|value| value.get("captured_at_ms")).and_then(Value::as_u64) else {
+        return false;
+    };
+    next.get("captured_at_ms").and_then(Value::as_u64)
+        .is_some_and(|next_ms| next_ms.saturating_sub(previous_ms) >= LIVE_GAME_HEARTBEAT_MS)
+}
+
 fn push_live_game_changed(
     previous_fingerprint: &mut Option<String>,
     previous_state: &mut Option<Value>,
@@ -2295,7 +2370,9 @@ fn push_live_game_changed(
     payload: Value,
     events: &mut Vec<(&'static str, Value)>,
 ) {
-    if previous_fingerprint.as_deref() == Some(next_fingerprint.as_str()) {
+    if previous_fingerprint.as_deref() == Some(next_fingerprint.as_str())
+        && !live_game_heartbeat_due(previous_state.as_ref(), &payload)
+    {
         return;
     }
 
@@ -2882,6 +2959,69 @@ fn participant_status(phase: &str, party: &Value) -> Value {
     json!({"status": status, "phase": phase, "game_started_at_ms": Value::Null, "lcu_ready": true, "agent_online": true})
 }
 
+fn valid_custom_discovery_roster(data: &Value) -> bool {
+    let Some(rows) = data.get("participants").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(active) = data.get("active_player_riot_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let valid_id = |id: &str| id.split_once('#').is_some_and(|(name, tag)| {
+        !name.trim().is_empty() && !tag.trim().is_empty()
+    });
+    if !valid_id(active) {
+        return false;
+    }
+    let aram = data.pointer("/game/map_number").and_then(Value::as_i64) == Some(12);
+    if (aram && (rows.is_empty() || rows.len() > 10)) || (!aram && rows.len() != 10) {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    let (mut blue, mut red) = (0usize, 0usize);
+    for player in rows {
+        let riot = player.get("riot_id").and_then(Value::as_str)
+            .filter(|id| valid_id(id))
+            .map(str::to_owned)
+            .or_else(|| {
+                let name = player.get("riot_id_game_name").and_then(Value::as_str)?;
+                let tag = player.get("riot_id_tag_line").and_then(Value::as_str)?;
+                let id = format!("{}#{}", name.trim(), tag.trim());
+                valid_id(&id).then_some(id)
+            })
+            .or_else(|| player.get("summoner_name").and_then(Value::as_str)
+                .filter(|id| valid_id(id)).map(str::to_owned));
+        let Some(riot) = riot else {
+            // ARAM may have bots/anonymous slots; Web only requires the actor
+            // identity and a bounded player list for an observation.
+            if aram { continue; }
+            return false;
+        };
+        if !ids.insert(riot.trim().to_lowercase()) && !aram {
+            return false;
+        }
+        if !aram {
+            if player.get("is_bot").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            match player.get("team").and_then(Value::as_str) {
+                Some("ORDER" | "BLUE" | "100") => blue += 1,
+                Some("CHAOS" | "RED" | "200") => red += 1,
+                _ => return false,
+            }
+        }
+    }
+    ids.contains(&active.trim().to_lowercase()) && (aram || (blue == 5 && red == 5))
+}
+
+fn should_collect_live_game(
+    live_game_polling: Option<bool>,
+    custom_game_id: Option<&str>,
+    discovery_sampled_game_id: Option<&str>,
+) -> bool {
+    live_game_polling.unwrap_or(true)
+        || custom_game_id.is_some_and(|id| Some(id) != discovery_sampled_game_id)
+}
+
 fn live_game_payload(value: &Value, events: Option<&Value>) -> Option<Value> {
     live_game_payload_at(value, events, unix_now_ms())
 }
@@ -3224,6 +3364,44 @@ fn live_player_payload(player: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn incomplete_custom_roster_remains_eligible_for_retry() {
+        let rows = (0..10).map(|i| json!({
+            "riot_id": format!("Player{i}#KR1"),
+            "team": if i < 5 { "ORDER" } else { "CHAOS" },
+        })).collect::<Vec<_>>();
+        let valid = json!({"active_player_riot_id": "Player0#KR1",
+            "game": {"map_number": 11}, "participants": rows});
+        assert!(valid_custom_discovery_roster(&valid));
+        let mut incomplete = valid.clone();
+        incomplete["participants"][0]["riot_id"] = Value::Null;
+        assert!(!valid_custom_discovery_roster(&incomplete));
+        let mut duplicate = valid.clone();
+        duplicate["participants"][1]["riot_id"] = json!("Player0#KR1");
+        assert!(!valid_custom_discovery_roster(&duplicate));
+        let mut incorrect_side = valid.clone();
+        incorrect_side["participants"][0]["team"] = json!("CHAOS");
+        assert!(!valid_custom_discovery_roster(&incorrect_side));
+    }
+
+    #[test]
+    fn relay_resync_rearms_one_shot_discovery_after_reconnect() {
+        let mut poller = LcuEventPoller::default();
+        poller.custom_discovery_sampled_game_id = Some("game-1".to_owned());
+        poller.force_live_game_resync();
+        assert_eq!(poller.custom_discovery_sampled_game_id, None);
+    }
+
+    #[test]
+    fn unobserved_custom_game_is_sampled_once_without_live_subscribers() {
+        assert!(should_collect_live_game(Some(false), Some("game-1"), None));
+        assert!(!should_collect_live_game(Some(false), Some("game-1"), Some("game-1")));
+        assert!(should_collect_live_game(Some(false), Some("game-2"), Some("game-1")));
+        assert!(!should_collect_live_game(Some(false), None, Some("game-1")));
+        assert!(should_collect_live_game(Some(true), Some("game-1"), Some("game-1")));
+        assert!(should_collect_live_game(None, None, None));
+    }
 
     #[test]
     fn gameflow_mode_evidence_requires_the_same_actual_game_id() {
@@ -4352,6 +4530,39 @@ mod tests {
         assert!(ops
             .iter()
             .all(|op| { op.get(1) != Some(&json!(["participants", 0, "items"])) }));
+    }
+
+    #[test]
+    fn live_clock_detects_pause_resume_and_resets_on_missing_samples() {
+        let mut clock = LiveGameClock::default();
+        let start = Instant::now();
+        assert_eq!(clock.observe("42", Some(3.189), start), Some(false));
+        for second in 1..3 {
+            assert_eq!(clock.observe("42", Some(3.189), start + Duration::from_secs(second)), Some(false));
+        }
+        assert_eq!(clock.observe("42", Some(3.189), start + Duration::from_secs(3)), Some(true));
+        assert_eq!(clock.observe("42", Some(3.903), start + Duration::from_secs(4)), Some(false));
+        assert_eq!(clock.observe("42", Some(3.903), start + Duration::from_secs(20)), Some(false));
+        assert_eq!(clock.observe("42", None, start + Duration::from_secs(21)), None);
+        assert_eq!(clock.observe("43", Some(0.0), start + Duration::from_secs(22)), Some(false));
+    }
+
+    #[test]
+    fn unchanged_live_state_emits_periodic_heartbeat_without_duplicate_events() {
+        let mut fingerprint = None;
+        let mut state = None;
+        let mut stream = None;
+        let mut seq = 0;
+        let mut events = Vec::new();
+        for captured in [1_000, 2_000, 10_999, 11_000] {
+            let data = json!({"captured_at_ms": captured, "game": {"id": 42, "time_seconds": 3.189}, "game_paused": true});
+            push_live_game_changed(&mut fingerprint, &mut state, &mut stream, &mut seq, true,
+                "same".to_owned(), data, &mut events);
+        }
+        assert_eq!(seq, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].1["kind"], "delta");
+        assert_eq!(events[1].1["captured_at_ms"], 11_000);
     }
 
     #[test]

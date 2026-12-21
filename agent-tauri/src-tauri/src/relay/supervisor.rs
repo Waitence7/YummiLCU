@@ -2817,6 +2817,9 @@ async fn connect_once(
                                 }
                                 session_bound = true;
                                 session_new_device = is_new_device;
+                                // Recover a previously sampled custom roster if Relay
+                                // restarted and lost its one-shot discovery cache.
+                                let _ = lcu_poll_worker.live_game_resync.try_send(());
                                 if runtime_config_enabled {
                                     send_shared_relay_message(&writer, Message::Text(json!({"type":"runtime_config_request"}).to_string().into()), "계정 런타임 설정 요청 실패").await?;
                                 }

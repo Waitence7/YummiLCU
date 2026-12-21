@@ -9,6 +9,9 @@ DEFAULTS = {
     "health_snapshot_enabled": True,
     "diagnostic_log_sync_enabled": True,
     "update_diagnostics_enabled": True,
+    "auto_update_enabled": True,
+    "downgrade_protection_enabled": True,
+    "legacy_stable_migration_enabled": True,
     "login_reminder_enabled": True,
     "login_reminder_interval_hours": 24,
     "beta_overlay_tutorial_reset_enabled": True,
@@ -35,6 +38,7 @@ DEFAULTS = {
 }
 RANGES = {"lcu_recovery_poll_secs": (5, 30), "reconnect_max_secs": (5, 30), "login_reminder_interval_hours": (6, 168)}
 RANGES.update({"recording_max_width": (640, 3840), "recording_max_height": (360, 2160), "recording_fps": (15, 60), "recording_hevc_bitrate": (1_000_000, 30_000_000), "recording_h264_bitrate": (1_000_000, 30_000_000)})
+UPDATE_POLICY_KEYS = frozenset({"auto_update_enabled", "downgrade_protection_enabled", "legacy_stable_migration_enabled"})
 CHANNELS = frozenset({"stable", "beta", "dev"})
 MAX_REVISION = 2**53 - 1
 WRITE = """

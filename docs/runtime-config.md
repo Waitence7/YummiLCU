@@ -82,3 +82,13 @@ Automatic updates resample main-window visibility immediately before the updater
 
 ## Legacy update track migration
 A current 0.8.0 agent with local stable-channel selection may install a signed stable 0.7.x release at or above 0.7.42, with the exact stable release label and normal rollout/minimum-version checks. No other downgrade or cross-channel install is permitted. The dev bridge stays on dev until the user selects another channel. Agents built before this rule and already stuck on stable 0.8.0 need the official stable installer once, because their old updater rejects the lower semver before downloading it.
+
+
+## Runtime update policy
+| Key | Default | Effect |
+|---|---|---|
+| auto_update_enabled | true | Relay permission for scheduled auto-updates; local auto-update opt-out still wins. |
+| downgrade_protection_enabled | true | Reject older versions and prerelease sequence rollback, except the separately controlled legacy migration. |
+| legacy_stable_migration_enabled | true | Permit the narrow 0.8.0 to 0.7.x (>=0.7.42) stable migration. |
+
+Turning downgrade protection off permits a strictly older, signed manifest on the locally selected track; it never selects a different track or accepts unsigned files. Turning both downgrade protection on and legacy migration off prohibits rollback, including the special migration. The flags do not force a specific version or override local auto-update preferences. An automatic check waits for a verified runtime-config response on startup; the flags and selected channel are checked again before the updater process is started. Explicit manual beta updates remain available but obey the downgrade policy. Extension fields are sent only to Agents advertising runtime_update_policy_v1; existing strict v1 clients continue receiving their previous settings. A new Agent connected to an old Relay uses defaults for the absent extension fields.

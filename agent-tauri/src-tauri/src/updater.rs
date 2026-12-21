@@ -370,23 +370,48 @@ fn rollout_seed() -> String {
         .unwrap_or_else(|| "yummi-lcu-tauri".into())
 }
 
-fn should_apply_target(
+// A rollback is limited to a signed manifest on the configured release track.
+// Do not reinstall the same release/build or accept ambiguous labels.
+fn is_explicit_same_track_rollback(target: &UpdateTarget, current_version: &str, current_label: &str, current_build: &str, channel: &str) -> bool {
+    let (Some(remote), Some(local)) = (version_tuple(&target.version), version_tuple(current_version)) else { return false; };
+    if target.channel.as_deref() != Some(channel) { return false; }
+    let Some(label) = target.release_label.as_deref() else { return false; };
+    if channel == "stable" {
+        return label == target.version && remote < local;
+    }
+    if !matches!(channel, "beta" | "dev") { return false; }
+    let Some(remote_sequence) = release_sequence(label, &target.version, channel) else { return false; };
+    if remote != local { return remote < local; }
+    if let Some(local_sequence) = release_sequence(current_label, current_version, channel) {
+        return remote_sequence < local_sequence;
+    }
+    // Legacy candidate builds can be compared by build ID if available.
+    matches!((target.build_id.as_deref().and_then(numeric_identifier), numeric_identifier(current_build)), (Some(r), Some(l)) if r < l)
+}
+
+#[cfg(test)]
+fn should_apply_target(target: &UpdateTarget, current_version: &str, current_release_label: &str, current_build_id: &str, config_channel: &str) -> bool {
+    should_apply_target_with_policy(target, current_version, current_release_label, current_build_id, config_channel, true, true)
+}
+
+fn should_apply_target_with_policy(
     target: &UpdateTarget,
     current_version: &str,
     current_release_label: &str,
     current_build_id: &str,
     config_channel: &str,
+    downgrade_protection: bool,
+    legacy_migration: bool,
 ) -> bool {
     if !update_channel_matches(target, config_channel) {
         return false;
     }
-    if !is_newer_target(
-        target,
-        current_version,
-        current_release_label,
-        current_build_id,
-        config_channel,
-    ) {
+    let migration = is_stable_track_migration(current_version, target, config_channel);
+    let newer = is_newer_target(target, current_version, current_release_label, current_build_id, config_channel);
+    let rollback = !downgrade_protection && is_explicit_same_track_rollback(
+        target, current_version, current_release_label, current_build_id, config_channel
+    );
+    if !(rollback || (newer && (!migration || legacy_migration))) {
         return false;
     }
     if target
@@ -700,12 +725,18 @@ async fn apply_update(
     };
     let current_version = env!("CARGO_PKG_VERSION");
     let (current_release_label, current_build_id, _) = installed_release_identity();
-    if !should_apply_target(
+    let settings = state.runtime_settings();
+    if !manual_beta && !settings.auto_update_enabled {
+        return Ok(ApplyUpdateOutcome::Blocked("runtime_auto_update_disabled".into()));
+    }
+    if !should_apply_target_with_policy(
         &target_manifest,
         current_version,
         &current_release_label,
         &current_build_id,
         &config.update_channel,
+        settings.downgrade_protection_enabled,
+        settings.legacy_stable_migration_enabled,
     ) {
         return Ok(ApplyUpdateOutcome::NoUpdate);
     }
@@ -952,6 +983,20 @@ async fn apply_update(
         )
         .await;
 
+    // Re-evaluate after downloading: a remote stop, channel change or local
+    // opt-out received during the download must prevent the handoff.
+    let current_config = state.config.read().await.clone();
+    let settings = state.runtime_settings();
+    let allowed = current_config.update_channel == config.update_channel
+        && (manual_beta || (current_config.auto_update_enabled && current_config.check_updates_on_startup && settings.auto_update_enabled))
+        && should_apply_target_with_policy(&target_manifest, current_version, &current_release_label, &current_build_id, &current_config.update_channel, settings.downgrade_protection_enabled, settings.legacy_stable_migration_enabled);
+    if !allowed {
+        state.report_update_diagnostic("blocked", "update_policy_changed_before_install", Some(target_manifest.version.clone())).await;
+        state.set_update_message(app, Some("업데이트 정책이 변경되어 설치를 보류했습니다.".into())).await;
+        let _ = fs::remove_dir_all(&work);
+        return Ok(ApplyUpdateOutcome::Blocked("update_policy_changed_before_install".into()));
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -991,6 +1036,13 @@ pub(crate) async fn auto_update_on_startup(app: AppHandle, state: Arc<AppState>)
             state
                 .report_update_diagnostic("blocked", "auto_update_enabled=false", None)
                 .await;
+        } else if !state.runtime_config.read().unwrap_or_else(|e| e.into_inner()).received {
+            // No verified policy yet. Retry quickly rather than applying a
+            // release before the remote kill switch is known.
+            state.report_update_diagnostic("blocked", "runtime_update_policy_pending", None).await;
+            check_succeeded = false;
+        } else if !state.runtime_settings().auto_update_enabled {
+            state.report_update_diagnostic("blocked", "runtime_auto_update_disabled", None).await;
         } else if let Some(url) = config.update_manifest_url.clone() {
             // Preserve the user's current UI state across an automatic update.
             // Previously every scheduled update restarted with --background, so an
@@ -1233,7 +1285,14 @@ async fn check_and_apply_update_inner(
         // A promoted beta/stable release may reuse the exact candidate binary.
         // In that case no executable update is necessary, but the runtime release
         // identity must still be synchronized from the signed manifest.
-        if update_channel_matches(&target, &config.update_channel) && current_build_matches_target(&target) {
+        let policy = state.runtime_settings();
+        let (local_label, local_build, _) = installed_release_identity();
+        if update_channel_matches(&target, &config.update_channel)
+            && target.version == env!("CARGO_PKG_VERSION")
+            && current_build_matches_target(&target)
+            && (target.release_label.as_deref() == Some(local_label.as_str())
+                || should_apply_target_with_policy(&target, env!("CARGO_PKG_VERSION"), &local_label, &local_build, &config.update_channel, policy.downgrade_protection_enabled, policy.legacy_stable_migration_enabled))
+        {
             if let Ok(executable) = std::env::current_exe() {
                 if let Some(dir) = executable.parent() {
                     if persist_release_identity(dir, &target).is_ok() {
@@ -1256,12 +1315,15 @@ async fn check_and_apply_update_inner(
             }
         }
         let (installed_release_label, installed_build_id, _) = installed_release_identity();
-        if should_apply_target(
+        let settings = state.runtime_settings();
+        if should_apply_target_with_policy(
             &target,
             env!("CARGO_PKG_VERSION"),
             &installed_release_label,
             &installed_build_id,
             &config.update_channel,
+            settings.downgrade_protection_enabled,
+            settings.legacy_stable_migration_enabled,
         ) {
             state
                 .report_update_diagnostic("update_available", "applicable", Some(target.version))
@@ -1589,6 +1651,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_update_policy_can_block_migration_or_allow_same_track_rollback() {
+        let target: UpdateTarget = serde_json::from_value(serde_json::json!({
+            "version": "0.7.42", "channel": "stable", "releaseLabel": "0.7.42",
+            "rolloutPercent": 100
+        })).unwrap();
+        let allowed = |version, channel, protect, migrate| should_apply_target_with_policy(&target, version, version, "local", channel, protect, migrate);
+        assert!(allowed("0.8.0", "stable", true, true));
+        assert!(!allowed("0.8.0", "stable", true, false));
+        assert!(!allowed("0.7.43", "stable", true, true));
+        assert!(allowed("0.7.43", "stable", false, false));
+        assert!(!allowed("0.7.43", "beta", false, true));
+        assert!(!allowed("0.7.42", "stable", false, true));
+        let beta: UpdateTarget = serde_json::from_value(serde_json::json!({
+            "version": "0.8.0", "channel": "beta", "releaseLabel": "0.8.0-beta.70",
+            "rolloutPercent": 100
+        })).unwrap();
+        assert!(!should_apply_target_with_policy(&beta,"0.8.0","0.8.0-beta.71","local","beta",true,true));
+        assert!(should_apply_target_with_policy(&beta,"0.8.0","0.8.0-beta.71","local","beta",false,true));
+    }
+
+    #[test]
     fn legacy_stable_track_migration_is_narrow_and_obeys_rollout() {
         let mut target: UpdateTarget = serde_json::from_value(serde_json::json!({
             "version": "0.7.42", "channel": "stable", "releaseLabel": "0.7.42",
@@ -1740,7 +1823,7 @@ mod tests {
             &Url::parse("https://yummi.gg/agent/releases/tauri/tauri-0.6.9.zip").unwrap()
         )
         .is_ok());
-        // Signed release manifests from older deployments can still use DuckDNS.
+        // Already-installed Agents can still receive signed legacy-host download URLs.
         assert!(validate_update_download_url(
             &Url::parse("https://yummi.duckdns.org/agent/releases/tauri/tauri-0.6.9.zip").unwrap()
         )

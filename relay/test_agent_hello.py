@@ -995,3 +995,36 @@ class RelayUrlSecurityTests(unittest.TestCase):
         ):
             self.assertEqual(config.tournament_api_base_url(), "http://api:4000")
             self.assertEqual(config.tournament_bot_internal_token(), "secret")
+
+
+class CustomDiscoveryPollingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gameflow_only_does_not_start_live_game_polling(self) -> None:
+        manager = ConnectionManager()
+        manager.subscribe_gameflow(42)
+        self.assertFalse(manager.live_game_polling_required(42))
+        websocket = _WebSocketStub()
+        await manager.register_bot_ws(websocket)
+        data = {"game": {"id": "8484730232"}, "participants": [{} for _ in range(10)]}
+        self.assertFalse(await manager.forward_live_game_update(42, data))
+        self.assertFalse(websocket.payloads)
+        self.assertTrue(await manager.forward_live_game_update(42, {**data, "custom_discovery": True}))
+        self.assertEqual(websocket.payloads[-1]["type"], "live_game_update")
+
+    async def test_lifecycle_and_cached_discovery_replay_on_bot_reconnect(self) -> None:
+        manager = ConnectionManager()
+        websocket = _WebSocketStub()
+        await manager.register_bot_ws(websocket)
+        data = {"game": {"id": "8484730232"}, "participants": [{} for _ in range(10)],
+                "custom_discovery": True}
+        self.assertTrue(await manager.forward_live_game_update(42, data))
+        self.assertTrue(await manager.forward_gameflow_update(
+            42, {"phase": "InProgress", "game_id": "8484730232"},
+        ))
+        self.assertEqual(websocket.payloads[-1], {
+            "type": "custom_discovery_lifecycle", "discord_id": 42,
+            "phase": "InProgress", "game_id": "8484730232",
+        })
+        restored = _WebSocketStub()
+        await manager.register_bot_ws(restored)
+        self.assertEqual(restored.payloads[-1]["type"], "live_game_update")
+        self.assertEqual(restored.payloads[-1]["data"], data)

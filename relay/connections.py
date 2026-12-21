@@ -699,6 +699,18 @@ class ConnectionManager:
                 await asyncio.wait_for(previous.close(code=1001), timeout=1.0)
             except Exception as exc:
                 logger.warning("교체된 Bot WS close 실패 error=%s", exc)
+        # Preserve discovery across Bot restarts without a new LCU read.
+        for did, (received_at, data) in tuple(self._live_game.items()):
+            if (data.get("custom_discovery") is True
+                    and did not in self._live_game_canonical
+                    and time.monotonic() - received_at < 3 * 60 * 60):
+                try:
+                    await self._send_bot_serialized(ws, {
+                        "type": "live_game_update", "discord_id": did, "data": data,
+                    })
+                except Exception:
+                    logger.exception("Bot 재연결 커스텀 탐색 복원 실패 discord_id=%s", did)
+                    break
 
     async def unregister_bot_ws(self, ws: WebSocket) -> None:
         async with self._lock:
@@ -754,8 +766,9 @@ class ConnectionManager:
         self._clear_live_game_cache_if_unsubscribed(did)
 
     def live_game_polling_required(self, discord_id: int) -> bool:
-        did = int(discord_id)
-        return did in self._live_game_subscribers or did in self._gameflow_subscribers
+        # Gameflow watchers need phase/EOG updates, not 1s live-client KDA.
+        # Unsubscribed custom discovery is collected once by the Agent itself.
+        return int(discord_id) in self._live_game_subscribers
 
     async def sync_live_game_polling(self, discord_id: int) -> bool:
         did = int(discord_id)
@@ -1128,20 +1141,27 @@ class ConnectionManager:
                 agent = self._agent_info.get(did)
                 if agent is not None:
                     agent["lcu_ready"] = True
-            if did not in self._gameflow_subscribers:
-                return False
+            subscribed = did in self._gameflow_subscribers
+            live = self._live_game.get(did)
+            custom_discovery = (isinstance(live, tuple) and
+                                live[1].get("custom_discovery") is True)
             ws = self._bot_ws
-        if ws is None:
+        if ws is None or (not subscribed and not custom_discovery):
             return False
         try:
-            await self._send_bot_serialized(
-                ws,
-                {
-                    "type": "gameflow_update",
+            if custom_discovery:
+                # Lightweight ongoing game evidence for the Bot's cached roster;
+                # never re-read allgamedata to match a late voice join.
+                await self._send_bot_serialized(ws, {
+                    "type": "custom_discovery_lifecycle",
                     "discord_id": did,
-                    "data": data,
-                }
-            )
+                    "phase": data.get("phase"),
+                    "game_id": data.get("game_id"),
+                })
+            if subscribed:
+                await self._send_bot_serialized(ws, {
+                    "type": "gameflow_update", "discord_id": did, "data": data,
+                })
             return True
         except Exception:
             logger.exception("봇 WS gameflow_update 전달 실패 discord_id=%s", did)
@@ -1211,13 +1231,9 @@ class ConnectionManager:
             elif game_id != self._live_game_canonical.get(did, {}).get("gameId"):
                 self._live_game_canonical.pop(did, None)
             recruitment_id = self._live_game_recruitments.get(did)
-            # 기존 gameflow 구독 봇도 별도 구독 명령 없이 실시간 경기 정보를 받을 수 있게
-            # 하되, 어느 이벤트에도 구독하지 않은 세션으로는 전달하지 않습니다.
-            if (
-                did not in self._live_game_subscribers
-                and did not in self._gameflow_subscribers
-                and data.get("custom_discovery") is not True
-            ):
+            # Gameflow-only subscriptions do not consume live-game snapshots.
+            # Explicit custom discovery is forwarded once for voice matching.
+            if did not in self._live_game_subscribers and data.get("custom_discovery") is not True:
                 logger.info(
                     "live_game_update 저장만 함: discord_id=%s game_id=%s participants=%s events=%s "
                     "전송=아니오 사유=구독자없음 모집_id=%s",
@@ -1251,12 +1267,13 @@ class ConnectionManager:
             await self._send_bot_serialized(ws, payload)
             logger.info(
                 "live_game_update 전송 완료: discord_id=%s game_id=%s participants=%s events=%s "
-                "전송=봇WS 모집_id=%s 대상=사용자 구독",
+                "전송=봇WS 모집_id=%s 대상=%s",
                 did,
                 game_id,
                 participant_count,
                 event_count,
                 recruitment_id or "없음",
+                "사용자 구독" if did in self._live_game_subscribers else "커스텀 자동 탐색",
             )
             return True
         except Exception:

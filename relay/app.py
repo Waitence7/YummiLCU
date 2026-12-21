@@ -136,6 +136,7 @@ _SERVER_CAPABILITIES = frozenset({
     "relay_reconnect",
     "event_ack",
     "runtime_config_v1",
+    "runtime_update_policy_v1",
     "login_reminder_stats_v1",
     "durable_event_replay",
     "gameflow_events",
@@ -3811,6 +3812,10 @@ async def _handle_agent_message(
         try:
             revision, document = await runtime_config.read(websocket.app.state.redis)
             response = runtime_config.effective(revision, document, info.get("release_channel"), conn.discord_id_for_ws(websocket))
+            # Older v1 Agents reject unknown fields, so negotiate extensions.
+            if info.get("capabilities", {}).get("runtime_update_policy_v1") is not True:
+                for key in runtime_config.UPDATE_POLICY_KEYS:
+                    response["settings"].pop(key, None)
         except Exception:
             logger.warning("runtime config unavailable", exc_info=True)
             return

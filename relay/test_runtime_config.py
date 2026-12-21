@@ -58,6 +58,24 @@ class RuntimeConfigTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 rc.validate_patch(invalid)
 
+    def test_update_policy_defaults_and_channel_overrides(self):
+        keys = rc.UPDATE_POLICY_KEYS
+        self.assertEqual(keys, {"auto_update_enabled", "downgrade_protection_enabled", "legacy_stable_migration_enabled"})
+        self.assertTrue(all(rc.DEFAULTS[k] is True for k in keys))
+        doc = rc.validate_document({"global": {"auto_update_enabled": False},
+            "channels": {"beta": {"auto_update_enabled": True, "downgrade_protection_enabled": False},
+                         "stable": {"legacy_stable_migration_enabled": False}}})
+        stable = rc.effective(1, doc, "stable")["settings"]
+        beta = rc.effective(1, doc, "beta")["settings"]
+        self.assertFalse(stable["auto_update_enabled"])
+        self.assertTrue(stable["downgrade_protection_enabled"])
+        self.assertFalse(stable["legacy_stable_migration_enabled"])
+        self.assertTrue(beta["auto_update_enabled"])
+        self.assertFalse(beta["downgrade_protection_enabled"])
+        for key in keys:
+            with self.assertRaises(ValueError):
+                rc.validate_patch({key: 1})
+
     def test_invalid(self):
         for patch_data in ({"lcu_dodge_enabled": 1}, {"unknown": True},
                            {"lcu_recovery_poll_secs": 0}, {"login_reminder_stats_enabled": False}):
@@ -86,6 +104,10 @@ class RuntimeConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet["revision"], 2)
         self.assertFalse(packet["account_bound"])
         self.assertFalse(packet["settings"]["lcu_dodge_enabled"])
+        self.assertTrue(rc.UPDATE_POLICY_KEYS.isdisjoint(packet["settings"]))
+        conn.agent_info_for_ws.return_value["capabilities"]["runtime_update_policy_v1"] = True
+        await _handle_agent_message(ws, conn, json.dumps({"type": "runtime_config_request"}))
+        self.assertTrue(rc.UPDATE_POLICY_KEYS.issubset(ws.send_json.await_args.args[0]["settings"]))
         conn.device_fingerprint_for_ws.return_value = None
         ws.send_json.reset_mock()
         await _handle_agent_message(ws, conn, json.dumps({"type": "runtime_config_request"}))
